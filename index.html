@@ -718,7 +718,7 @@ var CONFIG = {
       render(); signal('err');
       flash('err big', shortCode(d.sscc), 'PALLET VERNIETIGD', 0,
         stillOpen ? 'Staat sinds kort in de Folielijst. Niet wegzetten: annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + ' en verwittig bureau.'
-                  : 'Staat in de Folielijst als gebruikt. Niet wegzetten: verwittig bureau.');
+                  : 'Staat in de Folielijst als vernietigd. Niet wegzetten: verwittig bureau.');
     } else if (d.do === 'error') {
       render(); signal('err');
       flash('err', d.message, d.detail); // blijft staan tot de volgende toets of scan
