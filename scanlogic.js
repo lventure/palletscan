@@ -1,7 +1,8 @@
 /*
  * Palletscan – scanlogica
  * Zuivere functies zonder scherm of netwerk: een scan ontleden en valideren,
- * en beslissen wat er met de scan moet gebeuren. Dit bestand wordt gebruikt
+ * nagaan of een pallet vernietigd is, en beslissen wat er met de scan moet
+ * gebeuren. Dit bestand wordt gebruikt
  * door index.html én door de tests (tests/run.js en tests/index.html).
  */
 (function (root, factory) {
@@ -23,7 +24,13 @@
     barcodeCombineren: 'CMDCOMB',                // commando-barcode voor Combineer (reserve voor de toets)
     combineText: 'Samengevoegd met',             // kolom C bij combineren: deze tekst + korte code van de doelpallet
     shortCodeFrom: 14,                           // korte palletcode: cijfers 14 tot 17 van de SSCC
-    shortCodeLen: 4                              // (de vier laatste vóór het controlecijfer)
+    shortCodeLen: 4,                             // (de vier laatste vóór het controlecijfer)
+    // Vernietigde pallets (Folielijst): een nummer in de lijst slaat op een
+    // eigen SSCC (dit prefix) met dat palletnummer op de cijfers 13 tot 17.
+    // 404 = ...02|00404|2, 10404 (na 9999) = ...02|10404|x: geen verwarring.
+    ownSsccPrefix: '154199802502',
+    palletNumberFrom: 13,
+    palletNumberLen: 5
   };
 
   function withDefaults(cfg) {
@@ -144,30 +151,87 @@
   }
 
   /*
+   * Lijst van vernietigde pallets (kolom A van de Folielijst) omzetten naar
+   * iets om snel in op te zoeken. Aanvaard per regel:
+   *   - een palletnummer van 1 tot 5 cijfers (12, 0404, 10404)
+   *   - een volledige SSCC, in elke vorm die de scanner ook aanvaardt
+   * Al de rest (kopje, tekst, lege cellen, #N/A) wordt overgeslagen en geteld.
+   */
+  function destroyedSet(values) {
+    var set = { nums: Object.create(null), ssccs: Object.create(null), count: 0, ignored: 0 };
+    (Array.isArray(values) ? values : []).forEach(function (v) {
+      var s = clean(v);
+      if (!s) return;
+      if (/^[0-9]{1,5}$/.test(s)) {
+        var n = parseInt(s, 10);
+        if (n > 0) { if (!set.nums[n]) { set.nums[n] = true; set.count++; } }
+        else set.ignored++;
+        return;
+      }
+      var p = parseScan(s);
+      if (p.type === 'sscc') { if (!set.ssccs[p.sscc]) { set.ssccs[p.sscc] = true; set.count++; } return; }
+      set.ignored++;
+    });
+    return set;
+  }
+
+  /* Palletnummer van een eigen SSCC (cijfers 13 tot 17), of null voor een SSCC met een ander prefix. */
+  function palletNumber(sscc, cfg) {
+    var c = withDefaults(cfg), s = String(sscc || '');
+    var prefix = String(c.ownSsccPrefix || '');
+    if (!/^[0-9]{18}$/.test(s) || !prefix || s.slice(0, prefix.length) !== prefix) return null;
+    var from = Math.max(1, c.palletNumberFrom | 0), len = Math.max(1, c.palletNumberLen | 0);
+    var n = parseInt(s.slice(from - 1, from - 1 + len), 10);
+    return n > 0 ? n : null;
+  }
+
+  function isDestroyed(sscc, set, cfg) {
+    if (!set || !sscc) return false;
+    if (set.ssccs && set.ssccs[sscc]) return true;
+    var n = palletNumber(sscc, cfg);
+    return n !== null && !!(set.nums && set.nums[n]);
+  }
+
+  function destroyedError(sscc) {
+    return {
+      do: 'error', code: 'destroyed', sscc: sscc,
+      message: 'Pallet vernietigd',
+      detail: 'Pallet ' + tail(sscc) + ' staat in de Folielijst als gebruikt. Niet wegzetten: verwittig kantoor.'
+    };
+  }
+  function checker(check) { return typeof check === 'function' ? check : function () { return false; }; }
+
+  /*
    * Beslissen wat er gebeurt, gegeven de open pallet (SSCC of null) en een
-   * ontlede scan. Resultaat is één van:
+   * ontlede scan. "check" (optioneel) is een functie die voor een SSCC zegt
+   * of de pallet vernietigd is; zo'n pallet opent niet en krijgt niets meer.
+   * Resultaat is één van:
    *   { do: 'open',          sscc }
    *   { do: 'write',         sscc, target }   target = locatie of een vaste bestemming (bv. "Buffer")
    *   { do: 'combine_start', sscc }           Combineer gedrukt: deze pallet wordt leeg, scan nu de doelpallet
    *   { do: 'cancel',        sscc }
    *   { do: 'ignore' }                        niets doen (bv. dezelfde pallet opnieuw gescand)
-   *   { do: 'error',         message, detail }
+   *   { do: 'error',         message, detail }       bij een vernietigde pallet ook code: 'destroyed' en sscc
    */
-  function decide(openSscc, parsed) {
+  function decide(openSscc, parsed, check) {
+    var dead = checker(check);
     if (!parsed || parsed.type === 'error') {
       return { do: 'error', message: parsed ? parsed.message : 'Onbekende invoer', detail: parsed ? parsed.detail : '' };
     }
     if (parsed.type === 'sscc') {
-      if (!openSscc) return { do: 'open', sscc: parsed.sscc };
       if (openSscc === parsed.sscc) return { do: 'ignore' };
+      if (dead(parsed.sscc)) return destroyedError(parsed.sscc);
+      if (!openSscc) return { do: 'open', sscc: parsed.sscc };
       return { do: 'error', message: 'Er staat nog een pallet open', detail: 'Geef pallet ' + tail(openSscc) + ' eerst een plaats of status, of annuleer.' };
     }
     if (parsed.type === 'location') {
       if (!openSscc) return { do: 'error', message: 'Eerst pallet scannen', detail: 'Locatie ' + parsed.location + ' is niet weggeschreven.' };
+      if (dead(openSscc)) return destroyedError(openSscc); // lijst intussen ververst
       return { do: 'write', sscc: openSscc, target: parsed.location };
     }
     if (parsed.type === 'status') {
       if (!openSscc) return { do: 'error', message: 'Eerst pallet scannen', detail: 'Er staat geen pallet open.' };
+      if (dead(openSscc)) return destroyedError(openSscc);
       return { do: 'write', sscc: openSscc, target: parsed.target };
     }
     if (parsed.type === 'command' && parsed.command === 'ANNULEREN') {
@@ -175,6 +239,7 @@
     }
     if (parsed.type === 'command' && parsed.command === 'COMBINEREN') {
       if (!openSscc) return { do: 'error', message: 'Eerst pallet scannen', detail: 'Scan eerst de pallet die leeg is, druk dan Combineer.' };
+      if (dead(openSscc)) return destroyedError(openSscc);
       return { do: 'combine_start', sscc: openSscc };
     }
     return { do: 'error', message: 'Onbekende invoer', detail: '' };
@@ -188,23 +253,28 @@
    *   { do: 'combine_write',  from, to, target }   bevestigd: schrijf de rij weg; target = tekst voor kolom C
    *   { do: 'cancel',         sscc }
    *   { do: 'ignore' }
-   *   { do: 'error',          message, detail }
+   *   { do: 'error',          message, detail }       bij een vernietigde pallet ook code: 'destroyed' en sscc
+   * "check": zie decide. Een vernietigde pallet kan geen doelpallet zijn.
    */
-  function decideCombine(combine, parsed, cfg) {
+  function decideCombine(combine, parsed, cfg, check) {
+    var dead = checker(check);
     var from = combine && combine.from ? String(combine.from) : '';
     var to = combine && combine.to ? String(combine.to) : '';
-    if (!from) return decide(null, parsed);
+    if (!from) return decide(null, parsed, check);
     if (!parsed || parsed.type === 'error') {
       return { do: 'error', message: parsed ? parsed.message : 'Onbekende invoer', detail: parsed ? parsed.detail : '' };
     }
     if (parsed.type === 'sscc') {
       if (parsed.sscc === from) return { do: 'error', message: 'Dat is dezelfde pallet', detail: 'Scan de pallet waarop de goederen van ' + tail(from) + ' nu liggen.' };
       if (parsed.sscc === to) return { do: 'ignore' };
+      if (dead(parsed.sscc)) return destroyedError(parsed.sscc);
       return { do: 'combine_target', from: from, to: parsed.sscc };
     }
     if (parsed.type === 'command' && parsed.command === 'ANNULEREN') return { do: 'cancel', sscc: from };
     if (parsed.type === 'command' && parsed.command === 'COMBINEREN') {
       if (!to) return { do: 'error', message: 'Scan eerst de doelpallet', detail: 'De pallet waarop de goederen van ' + tail(from) + ' nu liggen.' };
+      if (dead(from)) return destroyedError(from);  // lijst intussen ververst
+      if (dead(to)) return destroyedError(to);
       return { do: 'combine_write', from: from, to: to, target: combineTarget(to, cfg) };
     }
     return { do: 'error', message: 'Scan een pallet', detail: 'Combineren bezig: scan de pallet waarop alles nu ligt, of annuleer.' };
@@ -219,6 +289,9 @@
     shortCode: shortCode,
     combineTarget: combineTarget,
     decide: decide,
-    decideCombine: decideCombine
+    decideCombine: decideCombine,
+    destroyedSet: destroyedSet,
+    palletNumber: palletNumber,
+    isDestroyed: isDestroyed
   };
 });

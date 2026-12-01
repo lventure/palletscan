@@ -14,7 +14,7 @@
    CONFIGURATIE – alle instelbare waarden staan hier samen.
    ====================================================================== */
 var CONFIG = {
-  APP_VERSION: "1.8.1",
+  APP_VERSION: "1.9.0",
 
   /* --- Verzenden ---------------------------------------------------- */
   // Web-app-adres van het Apps Script (eindigt op /exec).
@@ -65,6 +65,16 @@ var CONFIG = {
   SHORT_CODE_LEN: 4,
   KEYS_ANNULEREN: ["F8"],       // Esc niet: Android geeft Esc door als "Terug" en sluit dan de app
   BARCODE_ANNULEREN: "CMDESC",
+
+  /* --- Vernietigde pallets ------------------------------------------ */
+  // De app haalt de lijst van vernietigde pallets op (kolom A van de Folielijst,
+  // via het tabblad "Vernietigd" in de Sheet) en weigert zo'n pallet bij het
+  // scannen: ze opent niet en krijgt geen plaats, status of combinatie meer.
+  // Een nummer in de lijst geldt voor de eigen SSCC met dat palletnummer op de
+  // cijfers 13 tot 17; een volledige SSCC in de lijst geldt voor die SSCC.
+  DESTROYED_REFRESH_MIN: 10,        // zo vaak wordt de lijst opgehaald terwijl de app open staat
+  DESTROYED_STALE_HOURS: 24,        // ouder dan dit: oranje melding bovenaan
+  OWN_SSCC_PREFIX: "154199802502",  // eigen SSCC's; andere prefixen worden alleen op volledige SSCC nagekeken
 
   /* --- Gedrag --------------------------------------------------------- */
   DUPLICATE_SCAN_MS: 1500,   // dezelfde barcode binnen deze tijd = dubbele lezing, genegeerd
@@ -139,6 +149,12 @@ var CONFIG = {
   /* Gelukt: de korte palletcode groot, daaronder de plaats met vinkje */
   #flash.ok #flashtitle { font-size: min(36vw, 24vh, 260px); line-height: 1; letter-spacing: 0.02em; }
   #flash.ok #flashsub { font-size: min(13vw, 9vh, 96px); font-weight: 900; margin-top: 8px; line-height: 1.05; }
+  /* Vernietigde pallet: de korte code groot, daaronder PALLET VERNIETIGD */
+  #flash.big #flashicon { display: none; }
+  #flash.big #flashtitle { font-size: min(30vw, 22vh, 240px); line-height: 1; letter-spacing: 0.02em; }
+  #flash.big #flashsub { font-size: min(10vw, 7vh, 72px); font-weight: 900; margin-top: 6px; line-height: 1.05; }
+  #flashnote { font-size: clamp(14px, 4.4vw, 30px); font-weight: 700; margin-top: 8px; line-height: 1.15; }
+  #flashnote:empty { display: none; }
 
   /* Invoerregel */
   #f { flex: 0 0 auto; display: flex; background: #000; border-top: 2px solid #444; }
@@ -205,6 +221,9 @@ var CONFIG = {
     #flashsub { font-size: clamp(13px, 2.8vw, 22px); }
     #flash.ok #flashtitle { font-size: min(18vw, 40vh); }
     #flash.ok #flashsub { font-size: min(7vw, 16vh); }
+    #flash.big #flashtitle { font-size: min(18vw, 40vh); }
+    #flash.big #flashsub { font-size: min(5.6vw, 13vh); }
+    #flashnote { font-size: clamp(12px, 2.6vw, 20px); }
     #in, #kbd { font-size: clamp(16px, 3.4vw, 24px); }
     #actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     #actions #bCancel { grid-column: span var(--cancel-span, 1); }
@@ -249,7 +268,7 @@ var CONFIG = {
   <div id="ssccfull"></div>
   <div id="combto"></div>
   <div id="hint">Scan nu de LOCATIE</div>
-  <div id="flash"><div id="flashicon"></div><div id="flashtitle"></div><div id="flashsub"></div></div>
+  <div id="flash"><div id="flashicon"></div><div id="flashtitle"></div><div id="flashsub"></div><div id="flashnote"></div></div>
 </div>
 
 <form id="f" autocomplete="off">
@@ -290,6 +309,11 @@ var CONFIG = {
   </div>
   <div id="dlgmsg"></div>
 
+  <h3>Vernietigde pallets</h3>
+  <div id="sDestroyed"></div>
+  <div class="row"><button type="button" id="sDFetch" class="sec">Lijst nu ophalen</button></div>
+  <small>Uit de Folielijst (tabblad "Vernietigd" in de Sheet). Een pallet uit deze lijst wordt bij het scannen geweigerd. De lijst wordt vanzelf ververst.</small>
+
   <h3>Toetstest</h3>
   <div id="keytest">Druk op een toets (bv. F1)…</div>
   <small>Zet de waarde achter <b>key</b> of <b>code</b> in het configuratieblok bovenaan index.html.</small>
@@ -317,7 +341,8 @@ var CONFIG = {
     barcodeCombineren: CONFIG.BARCODE_COMBINEREN,
     combineText: CONFIG.COMBINE_TEXT,
     shortCodeFrom: CONFIG.SHORT_CODE_FROM,
-    shortCodeLen: CONFIG.SHORT_CODE_LEN
+    shortCodeLen: CONFIG.SHORT_CODE_LEN,
+    ownSsccPrefix: CONFIG.OWN_SSCC_PREFIX
   };
 
   /* ------------------------------------------------------------------
@@ -470,6 +495,22 @@ var CONFIG = {
   var openSscc = null;            // de pallet die open staat, of null
   var combine = null;             // combineren bezig: { from: SSCC die leeg wordt, to: doelpallet of null }
   var dlgOpen = false;
+  var blocked = [];               // geweigerde scans van vernietigde pallets: alleen voor de lijst onderaan, nooit naar de Sheet
+
+  /* ------------------------------------------------------------------
+     Vernietigde pallets: de lijst uit de Folielijst, bewaard op het toestel
+     zodat de controle ook zonder wifi werkt (met de laatst opgehaalde lijst).
+     Nog nooit opgehaald = geen controle (en een oranje melding bovenaan).
+     ------------------------------------------------------------------ */
+  var DESTROYED_KEY = 'palletscan.vernietigd';
+  var destroyed = { at: 0, values: [] };
+  var dset = L.destroyedSet([]);
+  var dstate = { loading: null, lastTry: 0, error: '', detail: '' };
+  try {
+    var dsaved = JSON.parse(localStorage.getItem(DESTROYED_KEY) || 'null');
+    if (dsaved && typeof dsaved.at === 'number' && Array.isArray(dsaved.values)) { destroyed = dsaved; dset = L.destroyedSet(dsaved.values); }
+  } catch (e) {}
+  function isDestroyed(sscc) { return L.isDestroyed(sscc, dset, LOGIC_CFG); }
   var inp = $('in');
 
   function timeText(ts) {
@@ -479,6 +520,12 @@ var CONFIG = {
   function dateTimeText(ts) {
     try { return new Date(ts).toLocaleString('nl-BE', { timeZone: 'Europe/Brussels', hour12: false }); }
     catch (e) { return new Date(ts).toString(); }
+  }
+  // "10:42" vandaag, anders "30/11".
+  function shortTime(ts) {
+    var d = new Date(ts), now = new Date();
+    if (d.toDateString() === now.toDateString()) return timeText(ts).slice(0, 5);
+    return d.getDate() + '/' + (d.getMonth() + 1);
   }
   function keyLabel(list, fallback) {
     var k = (list && list[0]) || fallback;
@@ -521,10 +568,12 @@ var CONFIG = {
 
     var list = $('hist');
     list.textContent = '';
-    if (!snap.history.length) {
+    // Geweigerde (vernietigde) pallets staan er ook tussen, alleen op dit scherm: ze gaan nooit naar de Sheet.
+    var items = snap.history.concat(blocked).sort(function (a, b) { return b.ts - a.ts; }).slice(0, 10);
+    if (!items.length) {
       var e = document.createElement('li'); e.className = 'empty'; e.textContent = 'Nog geen scans'; list.appendChild(e);
     }
-    snap.history.forEach(function (r) {
+    items.forEach(function (r) {
       var li = document.createElement('li');
       var t = document.createElement('span'); t.className = 't'; t.textContent = timeText(r.ts).slice(0, 5);
       var s = document.createElement('span'); s.className = 's';
@@ -533,7 +582,8 @@ var CONFIG = {
       var sc = document.createElement('b'); sc.className = 'sc'; sc.textContent = shortCode(r.sscc); s.appendChild(sc);
       var l = document.createElement('span'); l.className = 'l'; l.textContent = r.loc;
       var st = document.createElement('span');
-      if (rej[r.id]) { st.className = 'st rej'; st.textContent = '✖ geweigerd'; }
+      if (r.blocked) { st.className = 'st rej'; st.textContent = '✖'; var bw = document.createElement('span'); bw.className = 'w'; bw.textContent = ' niet weggeschreven'; st.appendChild(bw); }
+      else if (rej[r.id]) { st.className = 'st rej'; st.textContent = '✖ geweigerd'; }
       else if (waiting[r.id]) { st.className = 'st wait'; st.textContent = '⏳ wacht'; }
       else { // smal scherm: alleen het groene vinkje; breed scherm: met het woord erbij
         st.className = 'st sent'; st.textContent = '✔';
@@ -543,18 +593,19 @@ var CONFIG = {
       list.appendChild(li);
     });
 
-    $('footinfo').textContent = settings.dev + ' · v' + CONFIG.APP_VERSION;
+    $('footinfo').textContent = settings.dev + ' · v' + CONFIG.APP_VERSION + (destroyed.at ? ' · lijst ' + shortTime(destroyed.at) : '');
     $('rej').textContent = snap.rejected.length ? '✖ ' + snap.rejected.length + ' geweigerd' : '';
     renderNet();
   }
 
   var flashTimer = null;
-  function flash(kind, title, sub, ms) {
+  function flash(kind, title, sub, ms, note) {
     clearTimeout(flashTimer);
     $('flash').className = kind;
-    $('flashicon').textContent = kind === 'err' ? '✖' : ''; // gelukt: het vinkje staat bij de plaats
+    $('flashicon').textContent = /^err/.test(kind) ? '✖' : ''; // gelukt: het vinkje staat bij de plaats
     $('flashtitle').textContent = title || '';
     $('flashsub').textContent = sub || '';
+    $('flashnote').textContent = note || '';
     if (ms) flashTimer = setTimeout(hideFlash, ms);
   }
   function hideFlash() { clearTimeout(flashTimer); $('flash').className = ''; }
@@ -615,7 +666,7 @@ var CONFIG = {
       if (lastWriteRaw && cleaned === lastWriteRaw && justWritten()) return;
       lastWriteRaw = '';
       var parsed = L.parseScan(raw, LOGIC_CFG);
-      apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG) : L.decide(openSscc, parsed), cleaned);
+      apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed), cleaned);
     });
   }
   function chooseStatus(i) { // sneltoets of knop van een vaste bestemming
@@ -624,7 +675,7 @@ var CONFIG = {
       if (!openSscc && !combine && justWritten()) return;
       lastWriteRaw = '';
       if (combine) { apply({ do: 'error', message: 'Combineren bezig', detail: 'Scan de pallet waarop alles nu ligt, of annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + '.' }, ''); return; }
-      apply(L.decide(openSscc, { type: 'status', target: STATUSES[i].text }), '');
+      apply(L.decide(openSscc, { type: 'status', target: STATUSES[i].text }, isDestroyed), '');
     });
   }
   function chooseCombine() { // sneltoets of knop Combineer; tijdens het combineren: Bevestig
@@ -633,7 +684,7 @@ var CONFIG = {
       if (!openSscc && !combine && justWritten()) return;
       lastWriteRaw = '';
       var parsed = { type: 'command', command: 'COMBINEREN' };
-      apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG) : L.decide(openSscc, parsed), '');
+      apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed), '');
     });
   }
   function cancelPallet() {
@@ -659,6 +710,15 @@ var CONFIG = {
     } else if (d.do === 'cancel') {
       openSscc = null; combine = null; render(); signal('open');
       flash('info', 'Geannuleerd', 'Niets weggeschreven', 1500);
+    } else if (d.do === 'error' && d.code === 'destroyed') {
+      // Vernietigde pallet: rood, de korte code groot. Niets weggeschreven, alleen in de lijst onderaan.
+      var stillOpen = d.sscc === openSscc || (combine && d.sscc === combine.from);
+      blocked.unshift({ id: 'blok-' + Date.now(), ts: Date.now(), sscc: d.sscc, loc: 'VERNIETIGD', blocked: true });
+      blocked = blocked.slice(0, 10);
+      render(); signal('err');
+      flash('err big', shortCode(d.sscc), 'PALLET VERNIETIGD', 0,
+        stillOpen ? 'Staat sinds kort in de Folielijst. Niet wegzetten: annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + ' en verwittig kantoor.'
+                  : 'Staat in de Folielijst als gebruikt. Niet wegzetten: verwittig kantoor.');
     } else if (d.do === 'error') {
       render(); signal('err');
       flash('err', d.message, d.detail); // blijft staan tot de volgende toets of scan
@@ -708,6 +768,7 @@ var CONFIG = {
     else if (!endpoint() || !sharedKey()) { text = 'Niet ingesteld: open ⚙'; bad = true; }
     else if (net.kind === 'sending') text = 'Verzenden…';
     else if (net.kind === 'fail') { text = net.text; bad = true; }
+    else if (destroyedWarning()) { text = destroyedWarning(); bad = true; }
     else if (n === 0) text = 'Alles verzonden';
     else text = n + ' wacht' + (n === 1 ? '' : 'en') + ' op verzending';
     el.textContent = text; el.classList.toggle('bad', bad);
@@ -793,8 +854,68 @@ var CONFIG = {
     });
   }
 
-  window.addEventListener('online', function () { retryDelay = 0; flush(); });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) { retryDelay = 0; refresh().then(flush); keepFocus(); } });
+  /* ------------------------------------------------------------------
+     Lijst vernietigde pallets ophalen: bij de start, elke x minuten, zodra
+     er weer verbinding is, en met de knop in ⚙. Mislukt het, dan blijft de
+     vorige lijst gelden en volgt na een minuut een nieuwe poging.
+     ------------------------------------------------------------------ */
+  var DERR_TEXT = {
+    nolist: 'tabblad "Vernietigd" ontbreekt in de Sheet',
+    emptylist: 'tabblad "Vernietigd" bevat geen nummers',
+    listerror: 'fout in tabblad "Vernietigd" (IMPORTRANGE toegestaan?)',
+    oldscript: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie)',
+    badaction: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie)',
+    unauthorized: 'sleutel geweigerd',
+    badresponse: 'server antwoordt fout',
+    network: 'geen verbinding'
+  };
+  function derrText(code) { return DERR_TEXT[code] || ('serverfout ' + (code || '')); }
+  function destroyedWarning() {
+    if (!destroyed.at) {
+      if (dstate.loading) return '';
+      return 'Lijst vernietigde pallets ontbreekt' + (dstate.error ? ' (' + derrText(dstate.error) + ')' : '') + ': geen controle';
+    }
+    if (Date.now() - destroyed.at > CONFIG.DESTROYED_STALE_HOURS * 3600000) {
+      return 'Lijst vernietigde pallets van ' + dateTimeText(destroyed.at).replace(/:\d\d$/, '') + ': niet actueel' + (dstate.error ? ' (' + derrText(dstate.error) + ')' : '');
+    }
+    return '';
+  }
+  function fetchDestroyed() {
+    var url = endpoint(), key = sharedKey();
+    if (!url || !key) return Promise.resolve({ ok: false, error: 'nosettings' });
+    if (dstate.loading) return dstate.loading;
+    dstate.lastTry = Date.now();
+    function fail(code, detail) { dstate.error = code; dstate.detail = detail || ''; return { ok: false, error: code, detail: detail || '' }; }
+    dstate.loading = postJson(url, { key: key, action: 'vernietigd' }).then(function (res) {
+      if (res && res.ok && Array.isArray(res.values)) {
+        var set = L.destroyedSet(res.values);
+        if (!set.count) return fail('emptylist');
+        destroyed = { at: Date.now(), values: res.values };
+        dset = set;
+        try { localStorage.setItem(DESTROYED_KEY, JSON.stringify(destroyed)); } catch (e) {}
+        dstate.error = ''; dstate.detail = '';
+        return { ok: true, count: set.count, ignored: set.ignored };
+      }
+      // Een Code.gs van vóór 1.9.0 kent de vraag niet en antwoordt als op een lege verzending.
+      if (res && res.ok) return fail('oldscript');
+      return fail((res && res.error) || 'server', res && res.detail);
+    }, function () { return fail('network'); }).then(function (out) {
+      dstate.loading = null;
+      render();
+      if (dlgOpen) fillDestroyed();
+      return out;
+    });
+    return dstate.loading;
+  }
+  function maybeFetchDestroyed() {
+    if (document.hidden || dstate.loading) return;
+    var wait = dstate.error ? 60000 : CONFIG.DESTROYED_REFRESH_MIN * 60000;
+    if (!dstate.lastTry || Date.now() - dstate.lastTry >= wait) fetchDestroyed();
+  }
+  setInterval(maybeFetchDestroyed, 20000);
+
+  window.addEventListener('online', function () { retryDelay = 0; flush(); dstate.lastTry = 0; maybeFetchDestroyed(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { retryDelay = 0; refresh().then(flush); keepFocus(); maybeFetchDestroyed(); } });
   // Vangnet: elke 5 s het scherm gelijkzetten met de opslag en verzenden wat er nog staat.
   setInterval(function () { refresh().then(function () { if (!sending && !retryTimer && snap.queue.length) flush(); }); }, 5000);
 
@@ -844,7 +965,7 @@ var CONFIG = {
     if (/^F\d+$/.test(e.key)) { e.preventDefault(); return; } // andere functietoetsen: geen browserhulp, geen herladen
 
     // Een nieuwe toets of scan haalt een foutmelding weg.
-    if ($('flash').className === 'err') hideFlash();
+    if (/^err/.test($('flash').className)) hideFlash();
 
     // Staat de focus niet in het invoerveld, dan het teken zelf toevoegen.
     if (document.activeElement !== inp) {
@@ -878,7 +999,7 @@ var CONFIG = {
       if (openSscc || combine) { inp.value = ''; hideFlash(); cancelPallet(); }
     });
   }
-  inp.addEventListener('input', function () { if ($('flash').className === 'err') hideFlash(); });
+  inp.addEventListener('input', function () { if (/^err/.test($('flash').className)) hideFlash(); });
 
   var manualKeyboard = false; // ⌨ aangezet: dan altijd focus, ook met FOCUS_INPUT false
   function keepFocus() {
@@ -937,6 +1058,14 @@ var CONFIG = {
   }
   function dlgMsg(text, cls) { $('dlgmsg').textContent = text; $('dlgmsg').className = cls || ''; }
   function fillDump() { $('sDump').value = dumpText(); $('sRetry').hidden = !snap.rejected.length; }
+  function fillDestroyed() {
+    var t = destroyed.at
+      ? dset.count + ' palletnummers, opgehaald op ' + dateTimeText(destroyed.at) + '.'
+      : 'Nog niet opgehaald: er wordt niets geblokkeerd.';
+    if (dset.ignored) t += ' ' + dset.ignored + ' regel(s) in de lijst zijn geen nummer en worden genegeerd.';
+    if (dstate.error) t += ' Laatste poging mislukt: ' + derrText(dstate.error) + (dstate.detail ? ' (' + dstate.detail + ')' : '') + '.';
+    $('sDestroyed').textContent = t;
+  }
 
   function openDialog() {
     dlgOpen = true;
@@ -948,6 +1077,7 @@ var CONFIG = {
     $('sUrlHelp').textContent = CONFIG.ENDPOINT_URL ? 'Leeg laten om het adres uit index.html te gebruiken.' : 'Eindigt op /exec.';
     dlgMsg('');
     fillDump();
+    fillDestroyed();
     refresh().then(fillDump);
     $('dlg').hidden = false;
   }
@@ -970,9 +1100,19 @@ var CONFIG = {
     if (!endpoint() || !sharedKey()) { dlgMsg('Vul eerst adres en sleutel in.', 'bad'); return; }
     dlgMsg('Testen…');
     postJson(endpoint(), { key: sharedKey(), ping: true }).then(function (res) {
-      if (res && res.ok) dlgMsg('Verbinding in orde. Er is niets weggeschreven.', 'ok');
+      if (res && res.ok) { dlgMsg('Verbinding in orde. Er is niets weggeschreven.', 'ok'); fetchDestroyed(); }
       else dlgMsg(ERR_TEXT[res && res.error] || 'Serverfout: ' + ((res && res.error) || 'onbekend'), 'bad');
     }, function () { dlgMsg('Geen antwoord. Controleer de wifi, het adres, en of de web-app gepubliceerd is voor "Iedereen".', 'bad'); });
+  });
+  $('sDFetch').addEventListener('click', function () {
+    if (!readDialog()) { dlgMsg('Bewaren mislukt.', 'bad'); return; }
+    if (!endpoint() || !sharedKey()) { dlgMsg('Vul eerst adres en sleutel in.', 'bad'); return; }
+    dlgMsg('Lijst ophalen…');
+    fetchDestroyed().then(function (out) {
+      fillDestroyed();
+      if (out.ok) dlgMsg('Lijst opgehaald: ' + out.count + ' palletnummers.', 'ok');
+      else dlgMsg('Ophalen mislukt: ' + derrText(out.error) + (out.detail ? ' (' + out.detail + ')' : '') + '. De vorige lijst blijft gelden.', 'bad');
+    });
   });
   $('sRetry').addEventListener('click', function () {
     requeueRejected().then(function () { announce(); return refresh(); }).then(function () {
@@ -990,6 +1130,7 @@ var CONFIG = {
   render();
   keepFocus();
   refresh().then(flush);
+  maybeFetchDestroyed();
 })();
 </script>
 </body>
