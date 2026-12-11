@@ -24,6 +24,8 @@
     barcodeCombineren: 'CMDCOMB',                // commando-barcode voor Combineer (reserve voor de toets)
     combineText: 'Samengevoegd met',             // kolom C bij combineren: deze tekst + korte code van de doelpallet
     barcodeSplitsen: 'CMDSPLIT',                 // commando-barcode voor Splitsen (reserve voor de toets)
+    stockPalFrom: 14,                            // palletnummer in de stock: cijfers 14 tot 17 van de SSCC,
+    stockPalLen: 4,                              // zelfde regel als Bewerking!C en Code.gs
     shortCodeFrom: 14,                           // korte palletcode: cijfers 14 tot 17 van de SSCC
     shortCodeLen: 4,                             // (de vier laatste vóór het controlecijfer)
     // Vernietigde pallets (Folielijst): een nummer in de lijst slaat op een
@@ -292,8 +294,9 @@
 
   /* ---------------------------------------------------------------------
    * Splitsen: één productlijn van een pallet verplaatsen, uitnemen of
-   * vernietigen. De lijnen komen uit de stock (via Code.gs); de app schrijft
-   * één rij per actie in het tabblad Lijnscans.
+   * vernietigen. De lijnen komen uit de kopie van de stock op het toestel
+   * (opgehaald via Code.gs); elke actie gaat via de wachtrij naar het tabblad
+   * Lijnscans.
    * --------------------------------------------------------------------- */
   // Wat in kolom E van Lijnscans komt. De formules in Stock invoer zoeken op deze teksten.
   var SPLIT_ACTS = { MOVE: 'Verplaatst', OUT: 'Uitgenomen', DESTROY: 'Vernietigd' };
@@ -307,6 +310,38 @@
     return { do: 'error', message: 'Geen eigen pallet', detail: 'Pallet ' + tail(sscc) + ' heeft geen eigen SSCC. Splitsen kan alleen met eigen pallets.' };
   }
 
+  /* Palletnummer zoals de stock het kent ("404"), of '' voor een vreemde SSCC. */
+  function stockPalNr(sscc, cfg) {
+    if (!isOwnSscc(sscc, cfg)) return '';
+    var c = withDefaults(cfg), from = Math.max(1, c.stockPalFrom | 0), len = Math.max(1, c.stockPalLen | 0);
+    return String(parseInt(String(sscc).slice(from - 1, from - 1 + len), 10));
+  }
+
+  /*
+   * De lijnen van één pallet uit de kopie van de stock op het toestel.
+   *   cache   = { rows: [[effectief Pal NR, Pal NR, product, klant, stuks, meters]], merged: { nr: effectief nr } }
+   *   journal = eigen lijnacties die nog niet in de kopie zitten, oudste eerst:
+   *             [{ palnr, product, act, toNr }]. De laatste per lijn wint.
+   * Zelfde regels als Code.gs: Uitgenomen of Vernietigd = weg; Verplaatst =
+   * bij de doelpallet; samengevoegde pallets tellen bij hun doelpallet.
+   */
+  function stockLines(cache, journal, sscc, cfg) {
+    var nr = stockPalNr(sscc, cfg);
+    if (!nr || !cache || !Array.isArray(cache.rows)) return [];
+    var merged = cache.merged || {};
+    var eff = function (n) { n = String(n); return merged[n] !== undefined && merged[n] !== null ? String(merged[n]) : n; };
+    var target = eff(nr), over = Object.create(null), out = [];
+    (Array.isArray(journal) ? journal : []).forEach(function (j) { if (j) over[String(j.palnr) + String(j.product)] = j; });
+    cache.rows.forEach(function (r) {
+      if (!r || r.length < 3) return;
+      var o = over[String(r[1]) + String(r[2])];
+      if (o && (o.act === SPLIT_ACTS.OUT || o.act === SPLIT_ACTS.DESTROY)) return;
+      var e = o && o.act === SPLIT_ACTS.MOVE ? eff(o.toNr) : String(r[0]);
+      if (e === target) out.push({ palnr: String(r[1]), product: String(r[2]), klant: r[3] === null || r[3] === undefined ? '' : String(r[3]), stuks: typeof r[4] === 'number' ? r[4] : null, meters: typeof r[5] === 'number' ? r[5] : null });
+    });
+    return out;
+  }
+
   /* Een getypt lijnnummer ("3" + Enter) in de lijst: geeft de index (vanaf 0), of -1. */
   function lineIndex(raw, count) {
     var s = clean(raw);
@@ -318,7 +353,8 @@
   /*
    * Beslissen tijdens het splitsen. "split" is
    *   { sscc, lines, sel, act, to }
-   *   sscc  = de gescande pallet; lines = array van lijnen, of null zolang ze geladen worden;
+   *   sscc  = de gescande pallet;
+   *   lines = array van lijnen (null = nog niet beschikbaar);
    *   sel   = index van de gekozen lijn of null; act = gekozen actie (SPLIT_ACTS) of null;
    *   to    = doelpallet bij Verplaatst, of null.
    * "ev" is een ontlede scan (parseScan) of één van:
@@ -395,6 +431,8 @@
     SPLIT_ACTS: SPLIT_ACTS,
     isOwnSscc: isOwnSscc,
     lineIndex: lineIndex,
+    stockPalNr: stockPalNr,
+    stockLines: stockLines,
     destroyedSet: destroyedSet,
     palletNumber: palletNumber,
     isDestroyed: isDestroyed

@@ -14,7 +14,7 @@
    CONFIGURATIE – alle instelbare waarden staan hier samen.
    ====================================================================== */
 var CONFIG = {
-  APP_VERSION: "1.10.0",
+  APP_VERSION: "1.11.0",
 
   /* --- Verzenden ---------------------------------------------------- */
   // Web-app-adres van het Apps Script (eindigt op /exec).
@@ -63,7 +63,10 @@ var CONFIG = {
   // de pallet, druk Splitsen, kies een lijn (tik, of nummer + Enter), kies de
   // actie, en bevestig met de Splitsen-toets. Bij Verplaats: scan eerst de
   // doelpallet. Elke actie komt als één rij in het tabblad Lijnscans.
-  // Splitsen werkt alleen met verbinding: de lijnen komen uit de stock.
+  // Splitsen werkt ook zonder wifi: de app bewaart een kopie van de stock op
+  // het toestel en ververst die vanzelf. Acties gaan via de wachtrij.
+  STOCK_REFRESH_MIN: 5,             // zo vaak wordt de stocklijst opgehaald terwijl de app open staat
+  STOCK_STALE_MIN: 60,              // ouder dan dit: de tijd van de lijst staat in het oranje in de lijst
   KEYS_SPLITSEN: ["F3"],            // Splitsen starten; tijdens het splitsen: bevestig
   BARCODE_SPLITSEN: "CMDSPLIT",
   KEYS_SPLIT_VERPLAATS: ["F1"],     // deze drie gelden alleen tijdens het splitsen
@@ -155,6 +158,8 @@ var CONFIG = {
   body.split #main { background: #00695c; color: #fff; align-items: stretch; justify-content: flex-start; text-align: left; padding: 4px; }
   body.split #prompt, body.split #promptsub { display: none; }
   body.split #splitpanel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  #sphead .age { font-size: 0.55em; font-weight: 500; }
+  #sphead .age.old { color: #ffb74d; font-weight: 900; }
   #sphead { flex: 0 0 auto; font-size: clamp(20px, 7vw, 44px); font-weight: 900; line-height: 1.1; font-variant-numeric: tabular-nums; padding: 0 4px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #splist { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; list-style: none; }
   #splist li { margin-bottom: 4px; }
@@ -375,6 +380,11 @@ var CONFIG = {
   <div class="row"><button type="button" id="sDFetch" class="sec">Lijst nu ophalen</button></div>
   <small>Uit de Folielijst (tabblad "Vernietigd" in de Sheet). Een pallet uit deze lijst wordt bij het scannen geweigerd. De lijst wordt vanzelf ververst.</small>
 
+  <h3>Stocklijst (Splitsen)</h3>
+  <div id="sStock"></div>
+  <div class="row"><button type="button" id="sSFetch" class="sec">Stock nu ophalen</button></div>
+  <small>Kopie van de stocklijnen op dit toestel. Splitsen werkt hiermee ook zonder wifi. Wordt vanzelf ververst.</small>
+
   <h3>Toetstest</h3>
   <div id="keytest">Druk op een toets (bv. F1)…</div>
   <small>Zet de waarde achter <b>key</b> of <b>code</b> in het configuratieblok bovenaan index.html.</small>
@@ -531,6 +541,7 @@ var CONFIG = {
         (e.target.result || []).forEach(function (x) {
           var rec = { id: x.id, ts: x.ts, sscc: x.sscc, loc: x.loc, dev: x.dev };
           if (x.to) rec.to = x.to;
+          if (x.kind === 'line') { rec.kind = 'line'; rec.palnr = x.palnr; rec.product = x.product; rec.act = x.act; }
           q.add(rec);
         });
         r.clear();
@@ -556,12 +567,10 @@ var CONFIG = {
      ------------------------------------------------------------------ */
   var openSscc = null;            // de pallet die open staat, of null
   var combine = null;             // combineren bezig: { from: SSCC die leeg wordt, to: doelpallet of null }
-  // Splitsen bezig: { sscc, pal, lines (null = laden), sel, act, to, hi, v, sending, item }
+  // Splitsen bezig: { sscc, lines, sel, act, to, hi, v }
   //   sel = index van de gekozen lijn of null; act = gekozen actie; to = doelpallet bij Verplaatst;
-  //   hi = gemarkeerde lijn in de lijst (pijltjes); v = telt op bij elke nieuwe lijst;
-  //   sending = de actie is onderweg naar de server; item = wat verzonden is (zelfde ScanID bij opnieuw proberen).
+  //   hi = gemarkeerde lijn in de lijst (pijltjes); v = telt op bij elke nieuwe lijst.
   var split = null;
-  var splitToken = 0;             // een antwoord van een geannuleerde of oudere vraag wordt genegeerd
   var ACT = L.SPLIT_ACTS;
   var dlgOpen = false;
   var blocked = [];               // geweigerde scans van vernietigde pallets: alleen voor de lijst onderaan, nooit naar de Sheet
@@ -618,7 +627,7 @@ var CONFIG = {
     document.body.classList.toggle('open', !!active);
     document.body.classList.toggle('combine', !!combine);
     document.body.classList.toggle('split', !!split);
-    $('state').textContent = split ? (split.sending ? 'VERZENDEN…' : 'SPLITSEN') : combine ? 'COMBINEER' : openSscc ? 'PALLET OPEN' : 'WACHT OP PALLET';
+    $('state').textContent = split ? 'SPLITSEN' : combine ? 'COMBINEER' : openSscc ? 'PALLET OPEN' : 'WACHT OP PALLET';
     renderSplit();
     $('sscc').textContent = active ? shortCode(active) : '';
     fillFullSscc($('ssccfull'), active);
@@ -653,8 +662,7 @@ var CONFIG = {
       var sc = document.createElement('b'); sc.className = 'sc'; sc.textContent = shortCode(r.sscc); s.appendChild(sc);
       var l = document.createElement('span'); l.className = 'l'; l.textContent = r.loc;
       var st = document.createElement('span');
-      if (r.line) { st.className = 'st sent'; st.textContent = '✔'; }
-      else if (r.blocked) { st.className = 'st rej'; st.textContent = '✖'; var bw = document.createElement('span'); bw.className = 'w'; bw.textContent = ' niet weggeschreven'; st.appendChild(bw); }
+      if (r.blocked) { st.className = 'st rej'; st.textContent = '✖'; var bw = document.createElement('span'); bw.className = 'w'; bw.textContent = ' niet weggeschreven'; st.appendChild(bw); }
       else if (rej[r.id]) { st.className = 'st rej'; st.textContent = '✖ geweigerd'; }
       else if (waiting[r.id]) { st.className = 'st wait'; st.textContent = '⏳ wacht'; }
       else { // smal scherm: alleen het groene vinkje; breed scherm: met het woord erbij
@@ -688,7 +696,9 @@ var CONFIG = {
     if (!split) { splitDrawn = ''; return; }
     var lines = split.lines, sel = split.sel, line = lines && sel !== null ? lines[sel] : null;
     var kConfirm = keyLabel(CONFIG.KEYS_SPLITSEN, 'F3'), kCancel = keyLabel(CONFIG.KEYS_ANNULEREN, 'F8');
-    $('sphead').textContent = shortCode(split.sscc) + ' · ' + (lines ? lines.length + (lines.length === 1 ? ' lijn' : ' lijnen') : 'lijnen ophalen…');
+    $('sphead').textContent = shortCode(split.sscc) + ' · ' + lines.length + (lines.length === 1 ? ' lijn' : ' lijnen');
+    var age = document.createElement('span'); age.className = 'age' + (stockIsStale() ? ' old' : '');
+    age.textContent = ' · stand ' + shortTime(stock.at); $('sphead').appendChild(age);
     $('splist').hidden = !!line; $('spline').hidden = !line;
     var ready = !!line && !!split.act && (split.act !== ACT.MOVE || !!split.to);
     if (line) {
@@ -696,12 +706,11 @@ var CONFIG = {
       $('spqty').textContent = lineSub(line);
       $('spact').textContent = split.act === ACT.MOVE ? (split.to ? '→ op ' + shortCode(split.to) : 'VERPLAATS')
         : split.act === ACT.OUT ? 'UITGENOMEN' : split.act === ACT.DESTROY ? 'VERNIETIGEN' : '';
-      $('sphint').textContent = split.sending ? 'Verzenden…'
-        : ready ? kConfirm + ' = bevestig · ' + kCancel + ' = terug'
+      $('sphint').textContent = ready ? kConfirm + ' = bevestig · ' + kCancel + ' = terug'
         : split.act === ACT.MOVE ? 'Scan de pallet waarop de lijn NU ligt'
         : 'Kies: Verplaats, Uitgenomen of Vernietig';
     } else {
-      $('sphint').textContent = lines ? 'Tik op een lijn, of typ het nummer + Enter' : '';
+      $('sphint').textContent = 'Tik op een lijn, of typ het nummer + Enter';
       var sig = split.v + '|' + split.hi;
       if (sig !== splitDrawn) {
         splitDrawn = sig;
@@ -721,11 +730,11 @@ var CONFIG = {
     }
     if (!line) splitDrawn = split.v + '|' + split.hi; else splitDrawn = '';
     [['bSpMove', ACT.MOVE], ['bSpOut', ACT.OUT], ['bSpDestroy', ACT.DESTROY]].forEach(function (x) {
-      $(x[0]).classList.toggle('off', !line || split.sending);
+      $(x[0]).classList.toggle('off', !line);
       $(x[0]).classList.toggle('on', !!line && split.act === x[1]);
     });
-    $('bSpConfirm').classList.toggle('off', !ready || split.sending);
-    $('bSpConfirm').classList.toggle('ready', ready && !split.sending);
+    $('bSpConfirm').classList.toggle('off', !ready);
+    $('bSpConfirm').classList.toggle('ready', ready);
     if (splitLabels.cancel) splitLabels.cancel.textContent = line ? 'Terug' : 'Annuleer';
   }
 
@@ -798,7 +807,6 @@ var CONFIG = {
       lastWriteRaw = '';
       var parsed = L.parseScan(raw, LOGIC_CFG);
       if (split) {
-        if (split.sending) return;
         // In de lijst is een kort getal een lijnnummer ("3" + Enter).
         if (split.lines && split.sel === null && /^[0-9]{1,3}$/.test(cleaned)) parsed = { type: 'line', index: L.lineIndex(cleaned, split.lines.length) };
         apply(L.decideSplit(split, parsed, LOGIC_CFG, isDestroyed), cleaned);
@@ -815,7 +823,7 @@ var CONFIG = {
       lastWriteRaw = '';
       var parsed = { type: 'command', command: 'SPLITSEN' };
       if (split) {
-        if (split.sending || (split.sel === null && justWritten())) return; // tweede druk vlak na een gelukte actie
+        if (split.sel === null && justWritten()) return; // tweede druk vlak na een gelukte actie
         apply(L.decideSplit(split, parsed, LOGIC_CFG, isDestroyed), '');
       } else {
         apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed, LOGIC_CFG), '');
@@ -825,7 +833,7 @@ var CONFIG = {
   function splitEvent(ev) { // lijn of actie gekozen tijdens het splitsen
     if (dlgOpen) return;
     whenIdle(function () {
-      if (!split || split.sending) return;
+      if (!split) return;
       lastWriteRaw = '';
       apply(L.decideSplit(split, ev, LOGIC_CFG, isDestroyed), '');
     });
@@ -842,7 +850,7 @@ var CONFIG = {
     whenIdle(function () {
       if (!openSscc && !combine && justWritten()) return;
       lastWriteRaw = '';
-      if (split) { if (!split.sending) apply(SPLIT_BUSY, ''); return; }
+      if (split) { apply(SPLIT_BUSY, ''); return; }
       if (combine) { apply({ do: 'error', message: 'Combineren bezig', detail: 'Scan de pallet waarop alles nu ligt, of annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + '.' }, ''); return; }
       apply(L.decide(openSscc, { type: 'status', target: STATUSES[i].text }, isDestroyed), '');
     });
@@ -853,7 +861,7 @@ var CONFIG = {
       if (!openSscc && !combine && justWritten()) return;
       lastWriteRaw = '';
       var parsed = { type: 'command', command: 'COMBINEREN' };
-      if (split) { if (!split.sending) apply(SPLIT_BUSY, ''); return; }
+      if (split) { apply(SPLIT_BUSY, ''); return; }
       apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed), '');
     });
   }
@@ -862,7 +870,7 @@ var CONFIG = {
     whenIdle(function () {
       lastWriteRaw = '';
       var parsed = { type: 'command', command: 'ANNULEREN' };
-      if (split) { if (!split.sending) apply(L.decideSplit(split, parsed, LOGIC_CFG), ''); return; } // tijdens het verzenden niet: de actie is onderweg
+      if (split) { apply(L.decideSplit(split, parsed, LOGIC_CFG), ''); return; }
       apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG) : L.decide(openSscc, parsed), '');
     });
   }
@@ -881,19 +889,19 @@ var CONFIG = {
     } else if (d.do === 'split_start') {
       startSplit(d.sscc);
     } else if (d.do === 'split_select') {
-      split.sel = d.index; split.hi = d.index; split.act = null; split.to = null; split.item = null; hideFlash(); render(); signal('open');
+      split.sel = d.index; split.hi = d.index; split.act = null; split.to = null; hideFlash(); render(); signal('open');
     } else if (d.do === 'split_act') {
-      split.act = d.act; split.to = null; split.item = null; hideFlash(); render(); signal('open');
+      split.act = d.act; split.to = null; hideFlash(); render(); signal('open');
     } else if (d.do === 'split_target') {
-      split.to = d.to; split.item = null; hideFlash(); render(); signal('open');
+      split.to = d.to; hideFlash(); render(); signal('open');
     } else if (d.do === 'split_back') {
-      split.sel = null; split.act = null; split.to = null; split.item = null; hideFlash(); render(); signal('open');
+      split.sel = null; split.act = null; split.to = null; hideFlash(); render(); signal('open');
     } else if (d.do === 'split_write') {
-      sendLineAction(d);
+      commitLine(d);
     } else if (d.do === 'cancel') {
       var wasSplit = !!split;
-      openSscc = null; combine = null; split = null; splitToken++; render(); signal('open');
-      if (wasSplit) flash('info', 'Splitsen gesloten', '', 1200); // eerdere lijnacties blijven geschreven
+      openSscc = null; combine = null; split = null; render(); signal('open');
+      if (wasSplit) flash('info', 'Splitsen gesloten', '', 1200); // eerdere lijnacties blijven bewaard
       else flash('info', 'Geannuleerd', 'Niets weggeschreven', 1500);
     } else if (d.do === 'error' && d.code === 'destroyed') {
       // Vernietigde pallet: rood, de korte code groot. Niets weggeschreven, alleen in de lijst onderaan.
@@ -941,116 +949,162 @@ var CONFIG = {
   }
 
   /* ------------------------------------------------------------------
-     Splitsen: lijnen ophalen en een lijnactie verzenden. Anders dan een
-     gewone scan gaat dit NIET via de wachtrij: de lijst moet actueel zijn
-     en de server controleert elke actie. Zonder verbinding kan het niet.
+     Splitsen zonder wifi. De app bewaart een kopie van alle stocklijnen op
+     het toestel (localStorage) en ververst die bij de start, om de x minuten,
+     zodra er weer verbinding is en bij elke druk op Splitsen. Een lijnactie
+     gaat zoals een gewone scan eerst naar de wachtrij op het toestel en
+     daarna naar de server. Het "journaal" houdt de eigen acties bij die nog
+     niet in de kopie zitten, zodat de lijst op het scherm meteen klopt.
      ------------------------------------------------------------------ */
-  var SERR_TEXT = {
-    nostock: 'Tabblad "Stocklijnen" ontbreekt in de Sheet.',
-    stockerror: 'Fout in tabblad "Stocklijnen" (IMPORTRANGE toegestaan?).',
-    oldscript: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie).',
-    badaction: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie).',
-    unauthorized: 'Sleutel geweigerd: controleer ⚙.',
-    badresponse: 'Server antwoordt fout: controleer adres en publicatie.',
-    busy: 'Server bezet. Probeer opnieuw.',
-    network: 'Geen verbinding. Splitsen werkt alleen met wifi.'
-  };
-  function serrText(res) {
-    var code = (res && res.error) || 'server';
-    if (code === 'rejected') return 'Geweigerd: ' + ((res && res.reason) || 'onbekende reden') + '.';
-    return (SERR_TEXT[code] || 'Serverfout (' + code + ').') + (res && res.detail ? ' ' + res.detail : '');
-  }
-  function newSplitState(sscc) { return { sscc: sscc, pal: '', lines: null, sel: null, act: null, to: null, hi: 0, v: 0, sending: false, item: null }; }
+  var STOCK_KEY = 'palletscan.stock', JOURNAL_KEY = 'palletscan.lijnjournaal';
+  var stock = { at: 0, rows: [], merged: {} };
+  var journal = [];   // [{ id, palnr, product, act, toNr, sentAt }] oudste eerst; sentAt = 0 zolang de actie in de wachtrij staat
+  var sstate = { loading: null, lastTry: 0, error: '', detail: '' };
+  try {
+    var ssaved = JSON.parse(localStorage.getItem(STOCK_KEY) || 'null');
+    if (ssaved && typeof ssaved.at === 'number' && Array.isArray(ssaved.rows)) stock = { at: ssaved.at, rows: ssaved.rows, merged: ssaved.merged || {} };
+    var jsaved = JSON.parse(localStorage.getItem(JOURNAL_KEY) || '[]');
+    if (Array.isArray(jsaved)) journal = jsaved.filter(function (j) { return j && j.id; });
+  } catch (e) {}
+  function saveJournal() { try { localStorage.setItem(JOURNAL_KEY, JSON.stringify(journal)); } catch (e) {} }
+  function stockIsStale() { return !stock.at || Date.now() - stock.at > CONFIG.STOCK_STALE_MIN * 60000; }
+  function linesOf(sscc) { return L.stockLines(stock, journal, sscc, LOGIC_CFG); }
 
-  // Lijnen van de pallet ophalen. Mislukt het, dan blijft de pallet gewoon open (geel).
-  function startSplit(sscc) {
+  var SERR_TEXT = {
+    nostock: 'tabblad "Stocklijnen" ontbreekt in de Sheet',
+    stockerror: 'fout in tabblad "Stocklijnen" (IMPORTRANGE toegestaan?)',
+    oldscript: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie)',
+    badaction: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie)',
+    unauthorized: 'sleutel geweigerd',
+    badresponse: 'server antwoordt fout',
+    toobig: 'stocklijst past niet op het toestel',
+    network: 'geen verbinding'
+  };
+  function serrText(code) { return SERR_TEXT[code] || ('serverfout ' + (code || '')); }
+
+  function fetchStock() {
     var url = endpoint(), key = sharedKey();
+    if (!url || !key) return Promise.resolve({ ok: false, error: 'nosettings' });
+    if (sstate.loading) return sstate.loading;
+    var started = Date.now();
+    sstate.lastTry = started;
+    function fail(code, detail) { sstate.error = code; sstate.detail = detail || ''; return { ok: false, error: code, detail: detail || '' }; }
+    sstate.loading = postJson(url, { key: key, action: 'stock' }).then(function (res) {
+      if (res && res.ok && Array.isArray(res.rows)) {
+        var next = { at: Date.now(), rows: res.rows, merged: res.merged || {} };
+        try { localStorage.setItem(STOCK_KEY, JSON.stringify(next)); } catch (e) { return fail('toobig'); }
+        stock = next;
+        // Acties die de server al had vóór deze vraag vertrok, zitten nu in de kopie.
+        journal = journal.filter(function (j) { return !j.sentAt || j.sentAt >= started; });
+        saveJournal();
+        sstate.error = ''; sstate.detail = '';
+        return { ok: true, count: res.rows.length };
+      }
+      if (res && res.ok) return fail('oldscript'); // Code.gs van vóór 1.9.0 antwoordt als op een lege verzending
+      return fail((res && res.error) || 'server', res && res.detail);
+    }, function () { return fail('network'); }).then(function (out) {
+      sstate.loading = null;
+      if (out.ok) refreshSplitLines();
+      render();
+      if (dlgOpen) fillStock();
+      return out;
+    });
+    return sstate.loading;
+  }
+  function maybeFetchStock() {
+    if (document.hidden || sstate.loading) return;
+    var wait = sstate.error ? 60000 : CONFIG.STOCK_REFRESH_MIN * 60000;
+    if (!sstate.lastTry || Date.now() - sstate.lastTry >= wait) fetchStock();
+  }
+  setInterval(maybeFetchStock, 20000);
+
+  // Een nieuwe kopie is binnen terwijl de lijst open staat: de lijst opnieuw
+  // opbouwen. Niet als er al een lijn gekozen is (dan zou de keuze verspringen).
+  function refreshSplitLines() {
+    if (!split || split.sel !== null) return;
+    var lines = linesOf(split.sscc);
+    if (!lines.length) {
+      var sscc = split.sscc; split = null; openSscc = sscc; render();
+      flash('info', 'Geen lijnen meer', 'De stock is ververst: op pallet ' + shortCode(sscc) + ' ligt niets meer. De pallet blijft open.', 4000);
+      return;
+    }
+    if (JSON.stringify(lines) === JSON.stringify(split.lines)) return;
+    split.lines = lines; split.hi = Math.min(split.hi, lines.length - 1); split.v++;
+  }
+
+  // Splitsen starten met de kopie op het toestel. Zonder kopie kan het niet; de pallet blijft dan open (geel).
+  function startSplit(sscc) {
     function back(title, detail) {
       split = null; openSscc = sscc; render(); signal('err');
       flash('err', title, detail + ' De pallet blijft open.');
     }
-    if (!url || !key) { back('Niet ingesteld', 'Open ⚙ en vul adres en sleutel in.'); return; }
-    if (navigator.onLine === false) { back('Geen verbinding', 'Splitsen werkt alleen met wifi.'); return; }
-    var token = ++splitToken;
-    split = newSplitState(sscc); openSscc = null; combine = null;
-    hideFlash(); render(); signal('open');
-    postJson(url, { key: key, action: 'lijnen', sscc: sscc }).then(function (res) {
-      if (token !== splitToken || !split) return;
-      if (res && res.ok && Array.isArray(res.lines)) {
-        if (!res.lines.length) { back('Geen lijnen', 'Pallet ' + shortCode(sscc) + ' heeft geen productlijnen in de stock.'); return; }
-        split.lines = res.lines; split.pal = String(res.pal || ''); split.v++;
-        render();
-      } else if (res && res.ok) back('Splitsen mislukt', SERR_TEXT.oldscript); // Code.gs van vóór 1.9.0
-      else back('Splitsen mislukt', serrText(res));
-    }, function () {
-      if (token !== splitToken || !split) return;
-      back('Splitsen mislukt', SERR_TEXT.network);
-    });
-  }
-
-  // Na een geweigerde actie: de lijst opnieuw ophalen (een ander toestel was misschien eerst).
-  function reloadLines() {
-    if (!split) return;
-    var token = splitToken, sscc = split.sscc;
-    postJson(endpoint(), { key: sharedKey(), action: 'lijnen', sscc: sscc }).then(function (res) {
-      if (token !== splitToken || !split || split.sending) return;
-      if (res && res.ok && Array.isArray(res.lines)) {
-        if (!res.lines.length) { split = null; splitToken++; render(); return; }
-        split.lines = res.lines; split.sel = null; split.act = null; split.to = null; split.item = null; split.hi = 0; split.v++;
-        render();
-      }
-    }, function () {});
-  }
-
-  // De bevestigde actie verzenden. Blijft het antwoord uit, dan blijft alles
-  // staan en stuurt een nieuwe druk op Bevestig dezelfde actie met dezelfde
-  // ScanID: de server schrijft ze dan nooit twee keer.
-  function sendLineAction(d) {
-    if (!split || split.sending) return;
-    var url = endpoint(), key = sharedKey(), ts = Date.now(), sscc = split.sscc;
-    var item = split.item || { id: newId(ts), ts: ts, sscc: sscc, palnr: String(d.line.palnr), product: String(d.line.product), act: d.act, dev: settings.dev };
-    if (d.to && !split.item) item.to = String(d.to);
-    split.item = item; split.sending = true;
-    var token = splitToken;
-    hideFlash(); render();
-    function fail(title, detail) {
-      if (token !== splitToken || !split) return;
-      split.sending = false; render(); signal('err');
-      flash('err', title, detail);
+    if (!stock.at) {
+      fetchStock();
+      back('Stocklijst ontbreekt', 'De stock is nog nooit opgehaald' + (sstate.error ? ' (' + serrText(sstate.error) + ')' : '') + '. Eén keer wifi is nodig. Probeer zo dadelijk opnieuw.');
+      return;
     }
-    postJson(url, { key: key, action: 'lijnactie', item: item }).then(function (res) {
-      if (token !== splitToken || !split) return;
-      if (res && res.ok && Array.isArray(res.lines)) {
-        lastWriteAt = Date.now();
-        var what = item.act === ACT.MOVE ? 'Lijn → ' + shortCode(item.to) : item.act === ACT.OUT ? 'Lijn uitgenomen' : 'Lijn vernietigd';
-        blocked.unshift({ id: item.id, ts: item.ts, sscc: sscc, loc: what, line: true });
-        blocked = blocked.slice(0, 10);
-        signal('ok');
-        if (!res.lines.length) {
-          // Laatste lijn weg: splitsen sluiten en melden dat het label weg mag.
-          split = null; splitToken++; render();
-          flash('warn big', shortCode(sscc), 'PALLET LEEG', 0, '✔ ' + what + '. Er ligt niets meer op pallet ' + shortCode(sscc) + ': vernietig het label.');
-        } else {
-          split.lines = res.lines; split.sel = null; split.act = null; split.to = null; split.item = null; split.sending = false; split.hi = 0; split.v++;
-          render();
-          flash('ok line', shortCode(item.to || sscc), item.act === ACT.MOVE ? '✔ lijn verplaatst' : item.act === ACT.OUT ? '✔ lijn uitgenomen' : '✔ lijn vernietigd', 1800);
-        }
-      } else if (res && res.error === 'rejected') {
-        split.item = null;
-        fail('GEWEIGERD', serrText(res) + ' Niets weggeschreven. De lijst wordt ververst.');
-        reloadLines();
-      } else if (res && res.ok) {
-        split.item = null;
-        fail('Splitsen mislukt', SERR_TEXT.oldscript);
-      } else if (res && (res.error === 'busy' || res.error === 'badresponse')) {
-        fail('NIET BEVESTIGD', serrText(res) + ' Druk ' + keyLabel(CONFIG.KEYS_SPLITSEN, 'F3') + ' om opnieuw te verzenden.');
+    var lines = linesOf(sscc);
+    sstate.lastTry = 0; maybeFetchStock(); // meteen verversen als er verbinding is; de lijst past zich aan
+    if (!lines.length) { back('Geen lijnen', 'Pallet ' + shortCode(sscc) + ' heeft geen productlijnen in de stock (stand ' + shortTime(stock.at) + ').'); return; }
+    split = { sscc: sscc, lines: lines, sel: null, act: null, to: null, hi: 0, v: 1 };
+    openSscc = null; combine = null;
+    hideFlash(); render(); signal('open');
+  }
+
+  // De bevestigde lijnactie bewaren: eerst op schijf (wachtrij), dan pas de
+  // groene bevestiging. Verzenden gebeurt daarna vanzelf, ook uren later.
+  function commitLine(d) {
+    var ts = Date.now(), sscc = split.sscc;
+    var what = d.act === ACT.MOVE ? 'Lijn → ' + shortCode(d.to) : d.act === ACT.OUT ? 'Lijn uitgenomen' : 'Lijn vernietigd';
+    var rec = { id: newId(ts), ts: ts, sscc: sscc, loc: what, dev: settings.dev, kind: 'line', palnr: String(d.line.palnr), product: String(d.line.product), act: d.act };
+    if (d.to) rec.to = String(d.to);
+    busy = true;
+    addScan(rec).then(function () {
+      journal.push({ id: rec.id, palnr: rec.palnr, product: rec.product, act: rec.act, toNr: d.to ? L.stockPalNr(d.to, LOGIC_CFG) : '', sentAt: 0 });
+      saveJournal();
+      lastWriteAt = Date.now(); lastWriteRaw = '';
+      snap.queue = snap.queue.concat([rec]);
+      snap.history = [rec].concat(snap.history).slice(0, 10);
+      storageOk = true;
+      var lines = linesOf(sscc);
+      signal('ok');
+      if (!lines.length) {
+        // Laatste lijn weg: splitsen sluiten en melden dat het label weg mag.
+        split = null; render();
+        flash('warn big', shortCode(sscc), 'PALLET LEEG', 0, '✔ ' + what + '. Er ligt niets meer op pallet ' + shortCode(sscc) + ': vernietig het label.');
       } else {
-        split.item = null;
-        fail('Splitsen mislukt', serrText(res) + ' Niets weggeschreven.');
+        split.lines = lines; split.sel = null; split.act = null; split.to = null; split.hi = 0; split.v++;
+        render();
+        flash('ok line', shortCode(d.to || sscc), d.act === ACT.MOVE ? '✔ lijn verplaatst' : d.act === ACT.OUT ? '✔ lijn uitgenomen' : '✔ lijn vernietigd', 1800);
       }
+      announce();
+      release();
+      refresh().then(flush);
     }, function () {
-      fail('NIET BEVESTIGD', 'Geen antwoord van de server. Druk ' + keyLabel(CONFIG.KEYS_SPLITSEN, 'F3') + ' om opnieuw te verzenden.');
+      storageOk = false;
+      render(); signal('err');
+      flash('err', 'NIET BEWAARD', 'Opslag op het toestel mislukt. De lijn is niet gewijzigd. Verwittig de verantwoordelijke.');
+      release();
     });
+  }
+
+  // De server heeft lijnacties bevestigd of geweigerd: het journaal bijwerken.
+  // Een geweigerde actie verdwijnt uit het journaal (de lijn staat dus weer
+  // in de lijst) en geeft een rode melding: de goederen zijn al verplaatst.
+  function settleLines(ackedIds, rejectedRecs) {
+    var now = Date.now(), acked = {}, rej = {};
+    ackedIds.forEach(function (id) { acked[id] = true; });
+    rejectedRecs.forEach(function (r) { rej[r.id] = true; });
+    journal = journal.filter(function (j) { if (rej[j.id]) return false; if (acked[j.id] && !j.sentAt) j.sentAt = now; return true; });
+    saveJournal();
+    if (rejectedRecs.length) {
+      var r = rejectedRecs[0];
+      refreshSplitLines();
+      signal('err');
+      flash('err', 'LIJN GEWEIGERD', 'Pallet ' + shortCode(r.sscc) + ', ' + r.product + ': ' + (r.reason || 'geweigerd') + '. De stock is NIET gewijzigd. Verwittig kantoor.'
+        + (rejectedRecs.length > 1 ? ' (+' + (rejectedRecs.length - 1) + ' andere, zie ⚙)' : ''));
+      sstate.lastTry = 0; maybeFetchStock();
+    }
   }
 
   /* ------------------------------------------------------------------
@@ -1066,6 +1120,7 @@ var CONFIG = {
     else if (!endpoint() || !sharedKey()) { text = 'Niet ingesteld: open ⚙'; bad = true; }
     else if (net.kind === 'sending') text = 'Verzenden…';
     else if (net.kind === 'fail') { text = net.text; bad = true; }
+    else if (snap.rejected.some(function (r) { return r.kind === 'line'; })) { text = 'Lijnactie geweigerd: stock niet gewijzigd. Zie ⚙ en verwittig kantoor'; bad = true; }
     else if (destroyedWarning()) { text = destroyedWarning(); bad = true; }
     else if (n === 0) text = 'Alles verzonden';
     else text = n + ' wacht' + (n === 1 ? '' : 'en') + ' op verzending';
@@ -1093,6 +1148,9 @@ var CONFIG = {
     unauthorized: 'Sleutel geweigerd: controleer ⚙',
     badresponse: 'Server antwoordt fout: controleer adres en publicatie',
     busy: 'Server bezet: nieuwe poging volgt',
+    oldscript: 'Lijnacties wachten: Code.gs is te oud (Nieuwe versie implementeren)',
+    nostock: 'Lijnacties wachten: tabblad "Stocklijnen" ontbreekt',
+    stockerror: 'Lijnacties wachten: fout in tabblad "Stocklijnen"',
     storage: 'Opslag op het toestel hapert: nieuwe poging volgt'
   };
   function errText(code) {
@@ -1101,13 +1159,16 @@ var CONFIG = {
   }
 
   function sendBatch(url, key, batch) {
+    var isLines = batch[0].kind === 'line'; // een verzending bevat alleen scans of alleen lijnacties
     var payload = batch.map(function (r) {
-      var s = { id: r.id, ts: r.ts, sscc: r.sscc, loc: r.loc, dev: r.dev };
+      var s = isLines ? { id: r.id, ts: r.ts, sscc: r.sscc, palnr: r.palnr, product: r.product, act: r.act, dev: r.dev }
+                      : { id: r.id, ts: r.ts, sscc: r.sscc, loc: r.loc, dev: r.dev };
       if (r.to) s.to = r.to;
       return s;
     });
-    return postJson(url, { key: key, scans: payload }).then(function (res) {
+    return postJson(url, isLines ? { key: key, lines: payload } : { key: key, scans: payload }).then(function (res) {
       if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'server' };
+      if (isLines && res.kind !== 'lines') return { ok: false, error: 'oldscript' }; // een ouder Code.gs kent geen lijnacties
       var acked = {}, rejMap = {};
       (res.written || []).concat(res.duplicates || []).forEach(function (id) { acked[id] = true; });
       (res.rejected || []).forEach(function (r) { if (r && r.id) rejMap[r.id] = r.reason || 'geweigerd'; });
@@ -1117,7 +1178,10 @@ var CONFIG = {
         else if (rejMap[r.id]) { r.reason = rejMap[r.id]; rej.push(r); } // blokkeert de wachtrij niet, blijft wel op het toestel
       });
       if (!done.length && !rej.length) return { ok: false, error: 'server' };
-      return settle(done, rej).then(function () { announce(); return { ok: true }; },
+      return settle(done, rej).then(function () {
+        if (isLines) settleLines(batch.filter(function (r) { return acked[r.id]; }).map(function (r) { return r.id; }), rej);
+        announce(); return { ok: true };
+      },
                                     function () { return { ok: false, error: 'storage' }; });
     }, function () { return { ok: false, error: 'network' }; });
   }
@@ -1133,7 +1197,11 @@ var CONFIG = {
       snap = s; storageOk = true;
       if (!s.queue.length) return { ok: true, empty: true };
       setNet('sending');
-      return sendBatch(url, key, s.queue.slice(0, CONFIG.BATCH_SIZE));
+      // Gewone scans eerst, dan de lijnacties: een probleem met lijnacties (oud
+      // Code.gs, tabblad Stocklijnen stuk) houdt de gewone scans zo nooit tegen.
+      var scansFirst = s.queue.filter(function (r) { return r.kind !== 'line'; });
+      var pick = scansFirst.length ? scansFirst : s.queue;
+      return sendBatch(url, key, pick.slice(0, CONFIG.BATCH_SIZE));
     }, function () {
       storageOk = false;
       return { ok: false, error: 'storage' };
@@ -1212,8 +1280,8 @@ var CONFIG = {
   }
   setInterval(maybeFetchDestroyed, 20000);
 
-  window.addEventListener('online', function () { retryDelay = 0; flush(); dstate.lastTry = 0; maybeFetchDestroyed(); });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) { retryDelay = 0; refresh().then(flush); keepFocus(); maybeFetchDestroyed(); } });
+  window.addEventListener('online', function () { retryDelay = 0; flush(); dstate.lastTry = 0; maybeFetchDestroyed(); sstate.lastTry = 0; maybeFetchStock(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { retryDelay = 0; refresh().then(flush); keepFocus(); maybeFetchDestroyed(); maybeFetchStock(); } });
   // Vangnet: elke 5 s het scherm gelijkzetten met de opslag en verzenden wat er nog staat.
   setInterval(function () { refresh().then(function () { if (!sending && !retryTimer && snap.queue.length) flush(); }); }, 5000);
 
@@ -1369,7 +1437,7 @@ var CONFIG = {
      Instellingen per toestel
      ------------------------------------------------------------------ */
   function dumpText() {
-    var line = function (r, tag) { return [dateTimeText(r.ts), r.sscc, r.loc, r.id, r.dev || '', r.to || '', tag + (r.reason ? ': ' + r.reason : '')].join('\t'); };
+    var line = function (r, tag) { return [dateTimeText(r.ts), r.sscc, r.loc + (r.kind === 'line' ? ' [' + r.palnr + ' ' + r.product + ']' : ''), r.id, r.dev || '', r.to || '', tag + (r.reason ? ': ' + r.reason : '')].join('\t'); };
     var out = snap.queue.map(function (r) { return line(r, 'wacht'); }).concat(snap.rejected.map(function (r) { return line(r, 'geweigerd'); }));
     return out.length ? out.join('\n') : '(leeg)';
   }
@@ -1384,6 +1452,14 @@ var CONFIG = {
     $('sDestroyed').textContent = t;
   }
 
+  function fillStock() {
+    var t = stock.at ? stock.rows.length + ' stocklijnen, opgehaald op ' + dateTimeText(stock.at) + '.' : 'Nog niet opgehaald: Splitsen kan nog niet.';
+    var waitingLines = journal.filter(function (j) { return !j.sentAt; }).length;
+    if (waitingLines) t += ' ' + waitingLines + ' eigen lijnactie(s) wachten op verzending.';
+    if (sstate.error) t += ' Laatste poging mislukt: ' + serrText(sstate.error) + (sstate.detail ? ' (' + sstate.detail + ')' : '') + '.';
+    $('sStock').textContent = t;
+  }
+
   function openDialog() {
     dlgOpen = true;
     inp.value = ''; inp.blur();
@@ -1395,6 +1471,7 @@ var CONFIG = {
     dlgMsg('');
     fillDump();
     fillDestroyed();
+    fillStock();
     refresh().then(fillDump);
     $('dlg').hidden = false;
   }
@@ -1417,7 +1494,7 @@ var CONFIG = {
     if (!endpoint() || !sharedKey()) { dlgMsg('Vul eerst adres en sleutel in.', 'bad'); return; }
     dlgMsg('Testen…');
     postJson(endpoint(), { key: sharedKey(), ping: true }).then(function (res) {
-      if (res && res.ok) { dlgMsg('Verbinding in orde. Er is niets weggeschreven.', 'ok'); fetchDestroyed(); }
+      if (res && res.ok) { dlgMsg('Verbinding in orde. Er is niets weggeschreven.', 'ok'); fetchDestroyed(); fetchStock(); }
       else dlgMsg(ERR_TEXT[res && res.error] || 'Serverfout: ' + ((res && res.error) || 'onbekend'), 'bad');
     }, function () { dlgMsg('Geen antwoord. Controleer de wifi, het adres, en of de web-app gepubliceerd is voor "Iedereen".', 'bad'); });
   });
@@ -1429,6 +1506,16 @@ var CONFIG = {
       fillDestroyed();
       if (out.ok) dlgMsg('Lijst opgehaald: ' + out.count + ' palletnummers.', 'ok');
       else dlgMsg('Ophalen mislukt: ' + derrText(out.error) + (out.detail ? ' (' + out.detail + ')' : '') + '. De vorige lijst blijft gelden.', 'bad');
+    });
+  });
+  $('sSFetch').addEventListener('click', function () {
+    if (!readDialog()) { dlgMsg('Bewaren mislukt.', 'bad'); return; }
+    if (!endpoint() || !sharedKey()) { dlgMsg('Vul eerst adres en sleutel in.', 'bad'); return; }
+    dlgMsg('Stock ophalen…');
+    fetchStock().then(function (out) {
+      fillStock();
+      if (out.ok) dlgMsg('Stock opgehaald: ' + out.count + ' lijnen.', 'ok');
+      else dlgMsg('Ophalen mislukt: ' + serrText(out.error) + (out.detail ? ' (' + out.detail + ')' : '') + '. De vorige lijst blijft gelden.', 'bad');
     });
   });
   $('sRetry').addEventListener('click', function () {
@@ -1448,6 +1535,7 @@ var CONFIG = {
   keepFocus();
   refresh().then(flush);
   maybeFetchDestroyed();
+  maybeFetchStock();
 })();
 </script>
 </body>
