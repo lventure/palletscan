@@ -14,7 +14,7 @@
    CONFIGURATIE – alle instelbare waarden staan hier samen.
    ====================================================================== */
 var CONFIG = {
-  APP_VERSION: "1.9.0",
+  APP_VERSION: "1.10.0",
 
   /* --- Verzenden ---------------------------------------------------- */
   // Web-app-adres van het Apps Script (eindigt op /exec).
@@ -57,6 +57,18 @@ var CONFIG = {
   KEYS_COMBINEREN: ["F5"],
   BARCODE_COMBINEREN: "CMDCOMB",
   COMBINE_TEXT: "Samengevoegd met",
+
+  /* --- Splitsen ------------------------------------------------------- */
+  // Eén productlijn van een pallet verplaatsen, uitnemen of vernietigen: scan
+  // de pallet, druk Splitsen, kies een lijn (tik, of nummer + Enter), kies de
+  // actie, en bevestig met de Splitsen-toets. Bij Verplaats: scan eerst de
+  // doelpallet. Elke actie komt als één rij in het tabblad Lijnscans.
+  // Splitsen werkt alleen met verbinding: de lijnen komen uit de stock.
+  KEYS_SPLITSEN: ["F3"],            // Splitsen starten; tijdens het splitsen: bevestig
+  BARCODE_SPLITSEN: "CMDSPLIT",
+  KEYS_SPLIT_VERPLAATS: ["F1"],     // deze drie gelden alleen tijdens het splitsen
+  KEYS_SPLIT_UITGENOMEN: ["F2"],
+  KEYS_SPLIT_VERNIETIG: ["F4"],
 
   /* --- Annuleren ------------------------------------------------------ */
   // Korte palletcode, groot op het scherm: cijfers 14 tot 17 van de SSCC,
@@ -138,11 +150,34 @@ var CONFIG = {
   body.open #prompt, body.open #promptsub { display: none; }
   body:not(.open) #sscc, body:not(.open) #ssccfull, body:not(.open) #combto, body:not(.open) #hint { display: none; }
 
+  /* Splitsen: lijst van productlijnen, daarna de gekozen lijn */
+  #splitpanel { display: none; }
+  body.split #main { background: #00695c; color: #fff; align-items: stretch; justify-content: flex-start; text-align: left; padding: 4px; }
+  body.split #prompt, body.split #promptsub { display: none; }
+  body.split #splitpanel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  #sphead { flex: 0 0 auto; font-size: clamp(20px, 7vw, 44px); font-weight: 900; line-height: 1.1; font-variant-numeric: tabular-nums; padding: 0 4px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #splist { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; list-style: none; }
+  #splist li { margin-bottom: 4px; }
+  #splist button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: clamp(52px, 15vw, 84px); padding: 4px 8px; border-radius: 8px; background: #fff; color: #000; text-align: left; }
+  #splist button.hi { background: #ffd500; }
+  #splist .n { flex: 0 0 auto; min-width: 1.4em; font-size: clamp(22px, 7.5vw, 44px); font-weight: 900; text-align: center; font-variant-numeric: tabular-nums; }
+  #splist .p { flex: 1 1 auto; min-width: 0; font-size: clamp(15px, 4.6vw, 26px); font-weight: 900; line-height: 1.1; overflow-wrap: anywhere; }
+  #splist .q { display: block; font-size: clamp(12px, 3.6vw, 20px); font-weight: 500; margin-top: 2px; }
+  #spline { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; justify-content: center; text-align: center; padding: 0 4px; }
+  #spprod { font-size: clamp(20px, 6.4vw, 44px); font-weight: 900; line-height: 1.1; overflow-wrap: anywhere; }
+  #spqty { font-size: clamp(14px, 4.4vw, 28px); font-weight: 500; margin-top: 4px; }
+  #spact { font-size: min(11vw, 9vh, 96px); font-weight: 900; line-height: 1.05; margin-top: 8px; color: #ffd500; font-variant-numeric: tabular-nums; }
+  #spact:empty { display: none; }
+  #sphint { flex: 0 0 auto; font-size: clamp(14px, 4.4vw, 28px); font-weight: 700; text-align: center; padding-top: 2px; }
+  #splist[hidden], #spline[hidden] { display: none; }
+
   /* Bevestiging / fout over het hoofdvlak */
   #flash { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 6px; pointer-events: none; }
   #flash.ok { display: flex; background: #0a8f2e; color: #fff; }
   #flash.err { display: flex; background: #d00000; color: #fff; }
   #flash.info { display: flex; background: #424242; color: #fff; }
+  #flash.warn { display: flex; background: #ff9800; color: #000; }   /* pallet leeg na splitsen: blijft staan tot de volgende toets of scan */
+  #flash.line #flashsub { font-size: min(8vw, 7vh, 64px); }           /* lijnactie gelukt: langere tekst onder de palletcode */
   #flashicon { font-size: min(15vw, 14vh, 120px); line-height: 1; font-weight: 900; }
   #flashtitle { font-size: min(9.5vw, 10vh, 84px); font-weight: 900; line-height: 1.08; }
   #flashsub { font-size: clamp(15px, 5vw, 34px); font-weight: 700; margin-top: 6px; line-height: 1.15; overflow-wrap: anywhere; }
@@ -170,7 +205,17 @@ var CONFIG = {
   #actions button:active { background: #ffd500; }
   #actions #bCombine { background: #cfe0ff; }
   #actions #bCancel { background: #bdbdbd; grid-column: span var(--cancel-span, 1); }
+  #actions #bSplit { background: #b9e6de; }
+  #actions #bSpCancel { grid-column: span 2; }
   body:not(.open) #actions button { background: #333; color: #8a8a8a; }
+  /* Tijdens het splitsen: eigen knoppen (Verplaats, Uitgenomen, Vernietig, Bevestig, Annuleer) */
+  body:not(.split) #actions .sp { display: none; }
+  body.split #actions button:not(.sp) { display: none; }
+  body.split #actions .sp { background: #fff; color: #000; }
+  body.split #actions .sp.off { background: #333; color: #8a8a8a; }
+  body.split #actions .sp.on { background: #ffd500; color: #000; }
+  body.split #actions .sp.ready { background: #0a8f2e; color: #fff; }
+  body.split #actions #bSpCancel { background: #bdbdbd; color: #000; }
   body.combine #actions button { background: #333; color: #8a8a8a; }             /* tijdens combineren: alleen Combineer/Bevestig en Annuleer */
   body.combine #actions #bCombine { background: #cfe0ff; color: #000; }
   body.combine #actions #bCombine.confirm { background: #1e5bd6; color: #fff; }
@@ -200,7 +245,7 @@ var CONFIG = {
   @media (min-width: 600px) {
     #hist .s .head, #hist .st .w { display: inline; } #hist .s .dots, #hist .s .sc { display: none; }
     #actions { grid-template-columns: repeat(var(--n, 6), minmax(0, 1fr)); }
-    #actions #bCancel { grid-column: auto; }
+    #actions #bCancel, #actions #bSpCancel { grid-column: auto; }
   }
   @media (orientation: landscape) and (max-height: 500px) {
     body { display: grid; grid-template-columns: minmax(0, 54fr) minmax(0, 46fr); grid-template-rows: auto auto auto auto minmax(0, 1fr) auto; }
@@ -223,10 +268,20 @@ var CONFIG = {
     #flash.ok #flashsub { font-size: min(7vw, 16vh); }
     #flash.big #flashtitle { font-size: min(18vw, 40vh); }
     #flash.big #flashsub { font-size: min(5.6vw, 13vh); }
+    #flash.line #flashsub { font-size: min(4.6vw, 11vh); }
+    #sphead { font-size: clamp(16px, 3.6vw, 28px); }
+    #splist button { min-height: 44px; }
+    #splist .n { font-size: clamp(18px, 3.6vw, 28px); }
+    #splist .p { font-size: clamp(13px, 2.4vw, 20px); }
+    #splist .q { font-size: clamp(11px, 2vw, 16px); }
+    #spprod { font-size: clamp(16px, 3.2vw, 28px); }
+    #spqty, #sphint { font-size: clamp(12px, 2.4vw, 20px); }
+    #spact { font-size: min(6vw, 14vh); }
     #flashnote { font-size: clamp(12px, 2.6vw, 20px); }
     #in, #kbd { font-size: clamp(16px, 3.4vw, 24px); }
     #actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     #actions #bCancel { grid-column: span var(--cancel-span, 1); }
+    #actions #bSpCancel { grid-column: span 2; }
     #actions button { min-height: 50px; font-size: clamp(11px, 2.2vw, 20px); padding: 1px; }
     #actions button .k { font-size: clamp(16px, 3.4vw, 28px); }
     #hist { font-size: clamp(11px, 2.2vw, 16px); max-height: none; flex: 1 1 auto; min-height: 0; overflow-y: auto; border-top: 0; }
@@ -268,6 +323,12 @@ var CONFIG = {
   <div id="ssccfull"></div>
   <div id="combto"></div>
   <div id="hint">Scan nu de LOCATIE</div>
+  <div id="splitpanel">
+    <div id="sphead"></div>
+    <ol id="splist" aria-label="Productlijnen op de pallet"></ol>
+    <div id="spline" hidden><div id="spprod"></div><div id="spqty"></div><div id="spact"></div></div>
+    <div id="sphint"></div>
+  </div>
   <div id="flash"><div id="flashicon"></div><div id="flashtitle"></div><div id="flashsub"></div><div id="flashnote"></div></div>
 </div>
 
@@ -339,6 +400,7 @@ var CONFIG = {
     statuses: STATUSES,
     barcodeAnnuleren: CONFIG.BARCODE_ANNULEREN,
     barcodeCombineren: CONFIG.BARCODE_COMBINEREN,
+    barcodeSplitsen: CONFIG.BARCODE_SPLITSEN,
     combineText: CONFIG.COMBINE_TEXT,
     shortCodeFrom: CONFIG.SHORT_CODE_FROM,
     shortCodeLen: CONFIG.SHORT_CODE_LEN,
@@ -494,6 +556,13 @@ var CONFIG = {
      ------------------------------------------------------------------ */
   var openSscc = null;            // de pallet die open staat, of null
   var combine = null;             // combineren bezig: { from: SSCC die leeg wordt, to: doelpallet of null }
+  // Splitsen bezig: { sscc, pal, lines (null = laden), sel, act, to, hi, v, sending, item }
+  //   sel = index van de gekozen lijn of null; act = gekozen actie; to = doelpallet bij Verplaatst;
+  //   hi = gemarkeerde lijn in de lijst (pijltjes); v = telt op bij elke nieuwe lijst;
+  //   sending = de actie is onderweg naar de server; item = wat verzonden is (zelfde ScanID bij opnieuw proberen).
+  var split = null;
+  var splitToken = 0;             // een antwoord van een geannuleerde of oudere vraag wordt genegeerd
+  var ACT = L.SPLIT_ACTS;
   var dlgOpen = false;
   var blocked = [];               // geweigerde scans van vernietigde pallets: alleen voor de lijst onderaan, nooit naar de Sheet
 
@@ -548,7 +617,9 @@ var CONFIG = {
     var active = openSscc || (combine && combine.from) || null;
     document.body.classList.toggle('open', !!active);
     document.body.classList.toggle('combine', !!combine);
-    $('state').textContent = combine ? 'COMBINEER' : openSscc ? 'PALLET OPEN' : 'WACHT OP PALLET';
+    document.body.classList.toggle('split', !!split);
+    $('state').textContent = split ? (split.sending ? 'VERZENDEN…' : 'SPLITSEN') : combine ? 'COMBINEER' : openSscc ? 'PALLET OPEN' : 'WACHT OP PALLET';
+    renderSplit();
     $('sscc').textContent = active ? shortCode(active) : '';
     fillFullSscc($('ssccfull'), active);
     $('combto').textContent = combine && combine.to ? '→ op ' + shortCode(combine.to) : '';
@@ -582,7 +653,8 @@ var CONFIG = {
       var sc = document.createElement('b'); sc.className = 'sc'; sc.textContent = shortCode(r.sscc); s.appendChild(sc);
       var l = document.createElement('span'); l.className = 'l'; l.textContent = r.loc;
       var st = document.createElement('span');
-      if (r.blocked) { st.className = 'st rej'; st.textContent = '✖'; var bw = document.createElement('span'); bw.className = 'w'; bw.textContent = ' niet weggeschreven'; st.appendChild(bw); }
+      if (r.line) { st.className = 'st sent'; st.textContent = '✔'; }
+      else if (r.blocked) { st.className = 'st rej'; st.textContent = '✖'; var bw = document.createElement('span'); bw.className = 'w'; bw.textContent = ' niet weggeschreven'; st.appendChild(bw); }
       else if (rej[r.id]) { st.className = 'st rej'; st.textContent = '✖ geweigerd'; }
       else if (waiting[r.id]) { st.className = 'st wait'; st.textContent = '⏳ wacht'; }
       else { // smal scherm: alleen het groene vinkje; breed scherm: met het woord erbij
@@ -596,6 +668,65 @@ var CONFIG = {
     $('footinfo').textContent = settings.dev + ' · v' + CONFIG.APP_VERSION + (destroyed.at ? ' · lijst ' + shortTime(destroyed.at) : '');
     $('rej').textContent = snap.rejected.length ? '✖ ' + snap.rejected.length + ' geweigerd' : '';
     renderNet();
+  }
+
+  /* Splitsen: de lijst van lijnen, of de gekozen lijn met de actie. */
+  function num(n) { try { return Math.round(n).toLocaleString('nl-BE'); } catch (e) { return String(Math.round(n)); } }
+  function qtyText(l) {
+    var parts = [];
+    if (typeof l.stuks === 'number' && l.stuks) parts.push(num(l.stuks) + ' st');
+    if (typeof l.meters === 'number' && l.meters) parts.push(num(l.meters) + ' m');
+    return parts.join(' · ');
+  }
+  function lineSub(l) {
+    var klant = String(l.klant || '').trim(), q = qtyText(l);
+    return klant && q ? klant + ' · ' + q : klant || q;
+  }
+  var splitLabels = {};      // tekstknopen van de knoppen tijdens het splitsen
+  var splitDrawn = '';       // wat er nu in de lijst getekend staat: niet bij elke render opnieuw opbouwen (dat zet het scrollen terug)
+  function renderSplit() {
+    if (!split) { splitDrawn = ''; return; }
+    var lines = split.lines, sel = split.sel, line = lines && sel !== null ? lines[sel] : null;
+    var kConfirm = keyLabel(CONFIG.KEYS_SPLITSEN, 'F3'), kCancel = keyLabel(CONFIG.KEYS_ANNULEREN, 'F8');
+    $('sphead').textContent = shortCode(split.sscc) + ' · ' + (lines ? lines.length + (lines.length === 1 ? ' lijn' : ' lijnen') : 'lijnen ophalen…');
+    $('splist').hidden = !!line; $('spline').hidden = !line;
+    var ready = !!line && !!split.act && (split.act !== ACT.MOVE || !!split.to);
+    if (line) {
+      $('spprod').textContent = line.product;
+      $('spqty').textContent = lineSub(line);
+      $('spact').textContent = split.act === ACT.MOVE ? (split.to ? '→ op ' + shortCode(split.to) : 'VERPLAATS')
+        : split.act === ACT.OUT ? 'UITGENOMEN' : split.act === ACT.DESTROY ? 'VERNIETIGEN' : '';
+      $('sphint').textContent = split.sending ? 'Verzenden…'
+        : ready ? kConfirm + ' = bevestig · ' + kCancel + ' = terug'
+        : split.act === ACT.MOVE ? 'Scan de pallet waarop de lijn NU ligt'
+        : 'Kies: Verplaats, Uitgenomen of Vernietig';
+    } else {
+      $('sphint').textContent = lines ? 'Tik op een lijn, of typ het nummer + Enter' : '';
+      var sig = split.v + '|' + split.hi;
+      if (sig !== splitDrawn) {
+        splitDrawn = sig;
+        var list = $('splist'); list.textContent = '';
+        (lines || []).forEach(function (l, i) {
+          var li = document.createElement('li'), b = document.createElement('button');
+          b.type = 'button'; if (i === split.hi) b.className = 'hi';
+          var n = document.createElement('span'); n.className = 'n'; n.textContent = String(i + 1);
+          var p = document.createElement('span'); p.className = 'p'; p.textContent = l.product;
+          var q = document.createElement('span'); q.className = 'q'; q.textContent = lineSub(l); p.appendChild(q);
+          b.appendChild(n); b.appendChild(p);
+          b.addEventListener('click', function (e) { e.preventDefault(); unlockAudio(); chooseLine(i); keepFocus(); });
+          li.appendChild(b); list.appendChild(li);
+          if (i === split.hi && i > 0) { try { b.scrollIntoView({ block: 'nearest' }); } catch (e2) {} }
+        });
+      }
+    }
+    if (!line) splitDrawn = split.v + '|' + split.hi; else splitDrawn = '';
+    [['bSpMove', ACT.MOVE], ['bSpOut', ACT.OUT], ['bSpDestroy', ACT.DESTROY]].forEach(function (x) {
+      $(x[0]).classList.toggle('off', !line || split.sending);
+      $(x[0]).classList.toggle('on', !!line && split.act === x[1]);
+    });
+    $('bSpConfirm').classList.toggle('off', !ready || split.sending);
+    $('bSpConfirm').classList.toggle('ready', ready && !split.sending);
+    if (splitLabels.cancel) splitLabels.cancel.textContent = line ? 'Terug' : 'Annuleer';
   }
 
   var flashTimer = null;
@@ -666,14 +797,52 @@ var CONFIG = {
       if (lastWriteRaw && cleaned === lastWriteRaw && justWritten()) return;
       lastWriteRaw = '';
       var parsed = L.parseScan(raw, LOGIC_CFG);
-      apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed), cleaned);
+      if (split) {
+        if (split.sending) return;
+        // In de lijst is een kort getal een lijnnummer ("3" + Enter).
+        if (split.lines && split.sel === null && /^[0-9]{1,3}$/.test(cleaned)) parsed = { type: 'line', index: L.lineIndex(cleaned, split.lines.length) };
+        apply(L.decideSplit(split, parsed, LOGIC_CFG, isDestroyed), cleaned);
+        return;
+      }
+      apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed, LOGIC_CFG), cleaned);
     });
+  }
+  var SPLIT_BUSY = { do: 'error', message: 'Splitsen bezig', detail: 'Kies een lijn of een actie, of annuleer.' };
+  function chooseSplit() { // sneltoets of knop Splitsen; tijdens het splitsen: Bevestig
+    if (dlgOpen) return;
+    whenIdle(function () {
+      if (!openSscc && !combine && !split && justWritten()) return;
+      lastWriteRaw = '';
+      var parsed = { type: 'command', command: 'SPLITSEN' };
+      if (split) {
+        if (split.sending || (split.sel === null && justWritten())) return; // tweede druk vlak na een gelukte actie
+        apply(L.decideSplit(split, parsed, LOGIC_CFG, isDestroyed), '');
+      } else {
+        apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed, LOGIC_CFG), '');
+      }
+    });
+  }
+  function splitEvent(ev) { // lijn of actie gekozen tijdens het splitsen
+    if (dlgOpen) return;
+    whenIdle(function () {
+      if (!split || split.sending) return;
+      lastWriteRaw = '';
+      apply(L.decideSplit(split, ev, LOGIC_CFG, isDestroyed), '');
+    });
+  }
+  function chooseLine(i) { splitEvent({ type: 'line', index: i }); }
+  function chooseSplitAct(act) { splitEvent({ type: 'splitact', act: act }); }
+  function moveHighlight(step) {
+    if (!split || !split.lines || split.sel !== null || !split.lines.length) return;
+    split.hi = Math.max(0, Math.min(split.lines.length - 1, split.hi + step));
+    render();
   }
   function chooseStatus(i) { // sneltoets of knop van een vaste bestemming
     if (dlgOpen) return;
     whenIdle(function () {
       if (!openSscc && !combine && justWritten()) return;
       lastWriteRaw = '';
+      if (split) { if (!split.sending) apply(SPLIT_BUSY, ''); return; }
       if (combine) { apply({ do: 'error', message: 'Combineren bezig', detail: 'Scan de pallet waarop alles nu ligt, of annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + '.' }, ''); return; }
       apply(L.decide(openSscc, { type: 'status', target: STATUSES[i].text }, isDestroyed), '');
     });
@@ -684,6 +853,7 @@ var CONFIG = {
       if (!openSscc && !combine && justWritten()) return;
       lastWriteRaw = '';
       var parsed = { type: 'command', command: 'COMBINEREN' };
+      if (split) { if (!split.sending) apply(SPLIT_BUSY, ''); return; }
       apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG, isDestroyed) : L.decide(openSscc, parsed, isDestroyed), '');
     });
   }
@@ -692,6 +862,7 @@ var CONFIG = {
     whenIdle(function () {
       lastWriteRaw = '';
       var parsed = { type: 'command', command: 'ANNULEREN' };
+      if (split) { if (!split.sending) apply(L.decideSplit(split, parsed, LOGIC_CFG), ''); return; } // tijdens het verzenden niet: de actie is onderweg
       apply(combine ? L.decideCombine(combine, parsed, LOGIC_CFG) : L.decide(openSscc, parsed), '');
     });
   }
@@ -707,18 +878,32 @@ var CONFIG = {
       combine = { from: d.from, to: d.to }; hideFlash(); render(); signal('open');
     } else if (d.do === 'combine_write') {
       commit(d.from, d.target, cleaned, d.to);
+    } else if (d.do === 'split_start') {
+      startSplit(d.sscc);
+    } else if (d.do === 'split_select') {
+      split.sel = d.index; split.hi = d.index; split.act = null; split.to = null; split.item = null; hideFlash(); render(); signal('open');
+    } else if (d.do === 'split_act') {
+      split.act = d.act; split.to = null; split.item = null; hideFlash(); render(); signal('open');
+    } else if (d.do === 'split_target') {
+      split.to = d.to; split.item = null; hideFlash(); render(); signal('open');
+    } else if (d.do === 'split_back') {
+      split.sel = null; split.act = null; split.to = null; split.item = null; hideFlash(); render(); signal('open');
+    } else if (d.do === 'split_write') {
+      sendLineAction(d);
     } else if (d.do === 'cancel') {
-      openSscc = null; combine = null; render(); signal('open');
-      flash('info', 'Geannuleerd', 'Niets weggeschreven', 1500);
+      var wasSplit = !!split;
+      openSscc = null; combine = null; split = null; splitToken++; render(); signal('open');
+      if (wasSplit) flash('info', 'Splitsen gesloten', '', 1200); // eerdere lijnacties blijven geschreven
+      else flash('info', 'Geannuleerd', 'Niets weggeschreven', 1500);
     } else if (d.do === 'error' && d.code === 'destroyed') {
       // Vernietigde pallet: rood, de korte code groot. Niets weggeschreven, alleen in de lijst onderaan.
-      var stillOpen = d.sscc === openSscc || (combine && d.sscc === combine.from);
+      var stillOpen = d.sscc === openSscc || (combine && d.sscc === combine.from) || (split && d.sscc === split.sscc);
       blocked.unshift({ id: 'blok-' + Date.now(), ts: Date.now(), sscc: d.sscc, loc: 'VERNIETIGD', blocked: true });
       blocked = blocked.slice(0, 10);
       render(); signal('err');
       flash('err big', shortCode(d.sscc), 'PALLET VERNIETIGD', 0,
-        stillOpen ? 'Staat sinds kort in de Folielijst. Niet wegzetten: annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + ' en verwittig bureau.'
-                  : 'Staat in de Folielijst als vernietigd. Niet wegzetten: verwittig bureau.');
+        stillOpen ? 'Staat sinds kort in de Folielijst. Niet wegzetten: annuleer met ' + keyLabel(CONFIG.KEYS_ANNULEREN, 'F8') + ' en verwittig kantoor.'
+                  : 'Staat in de Folielijst als gebruikt. Niet wegzetten: verwittig kantoor.');
     } else if (d.do === 'error') {
       render(); signal('err');
       flash('err', d.message, d.detail); // blijft staan tot de volgende toets of scan
@@ -752,6 +937,119 @@ var CONFIG = {
       render(); signal('err');
       flash('err', 'NIET BEWAARD', 'Opslag op het toestel mislukt. Pallet blijft open. Verwittig de verantwoordelijke.');
       release();
+    });
+  }
+
+  /* ------------------------------------------------------------------
+     Splitsen: lijnen ophalen en een lijnactie verzenden. Anders dan een
+     gewone scan gaat dit NIET via de wachtrij: de lijst moet actueel zijn
+     en de server controleert elke actie. Zonder verbinding kan het niet.
+     ------------------------------------------------------------------ */
+  var SERR_TEXT = {
+    nostock: 'Tabblad "Stocklijnen" ontbreekt in de Sheet.',
+    stockerror: 'Fout in tabblad "Stocklijnen" (IMPORTRANGE toegestaan?).',
+    oldscript: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie).',
+    badaction: 'Code.gs is te oud: opnieuw implementeren (Nieuwe versie).',
+    unauthorized: 'Sleutel geweigerd: controleer ⚙.',
+    badresponse: 'Server antwoordt fout: controleer adres en publicatie.',
+    busy: 'Server bezet. Probeer opnieuw.',
+    network: 'Geen verbinding. Splitsen werkt alleen met wifi.'
+  };
+  function serrText(res) {
+    var code = (res && res.error) || 'server';
+    if (code === 'rejected') return 'Geweigerd: ' + ((res && res.reason) || 'onbekende reden') + '.';
+    return (SERR_TEXT[code] || 'Serverfout (' + code + ').') + (res && res.detail ? ' ' + res.detail : '');
+  }
+  function newSplitState(sscc) { return { sscc: sscc, pal: '', lines: null, sel: null, act: null, to: null, hi: 0, v: 0, sending: false, item: null }; }
+
+  // Lijnen van de pallet ophalen. Mislukt het, dan blijft de pallet gewoon open (geel).
+  function startSplit(sscc) {
+    var url = endpoint(), key = sharedKey();
+    function back(title, detail) {
+      split = null; openSscc = sscc; render(); signal('err');
+      flash('err', title, detail + ' De pallet blijft open.');
+    }
+    if (!url || !key) { back('Niet ingesteld', 'Open ⚙ en vul adres en sleutel in.'); return; }
+    if (navigator.onLine === false) { back('Geen verbinding', 'Splitsen werkt alleen met wifi.'); return; }
+    var token = ++splitToken;
+    split = newSplitState(sscc); openSscc = null; combine = null;
+    hideFlash(); render(); signal('open');
+    postJson(url, { key: key, action: 'lijnen', sscc: sscc }).then(function (res) {
+      if (token !== splitToken || !split) return;
+      if (res && res.ok && Array.isArray(res.lines)) {
+        if (!res.lines.length) { back('Geen lijnen', 'Pallet ' + shortCode(sscc) + ' heeft geen productlijnen in de stock.'); return; }
+        split.lines = res.lines; split.pal = String(res.pal || ''); split.v++;
+        render();
+      } else if (res && res.ok) back('Splitsen mislukt', SERR_TEXT.oldscript); // Code.gs van vóór 1.9.0
+      else back('Splitsen mislukt', serrText(res));
+    }, function () {
+      if (token !== splitToken || !split) return;
+      back('Splitsen mislukt', SERR_TEXT.network);
+    });
+  }
+
+  // Na een geweigerde actie: de lijst opnieuw ophalen (een ander toestel was misschien eerst).
+  function reloadLines() {
+    if (!split) return;
+    var token = splitToken, sscc = split.sscc;
+    postJson(endpoint(), { key: sharedKey(), action: 'lijnen', sscc: sscc }).then(function (res) {
+      if (token !== splitToken || !split || split.sending) return;
+      if (res && res.ok && Array.isArray(res.lines)) {
+        if (!res.lines.length) { split = null; splitToken++; render(); return; }
+        split.lines = res.lines; split.sel = null; split.act = null; split.to = null; split.item = null; split.hi = 0; split.v++;
+        render();
+      }
+    }, function () {});
+  }
+
+  // De bevestigde actie verzenden. Blijft het antwoord uit, dan blijft alles
+  // staan en stuurt een nieuwe druk op Bevestig dezelfde actie met dezelfde
+  // ScanID: de server schrijft ze dan nooit twee keer.
+  function sendLineAction(d) {
+    if (!split || split.sending) return;
+    var url = endpoint(), key = sharedKey(), ts = Date.now(), sscc = split.sscc;
+    var item = split.item || { id: newId(ts), ts: ts, sscc: sscc, palnr: String(d.line.palnr), product: String(d.line.product), act: d.act, dev: settings.dev };
+    if (d.to && !split.item) item.to = String(d.to);
+    split.item = item; split.sending = true;
+    var token = splitToken;
+    hideFlash(); render();
+    function fail(title, detail) {
+      if (token !== splitToken || !split) return;
+      split.sending = false; render(); signal('err');
+      flash('err', title, detail);
+    }
+    postJson(url, { key: key, action: 'lijnactie', item: item }).then(function (res) {
+      if (token !== splitToken || !split) return;
+      if (res && res.ok && Array.isArray(res.lines)) {
+        lastWriteAt = Date.now();
+        var what = item.act === ACT.MOVE ? 'Lijn → ' + shortCode(item.to) : item.act === ACT.OUT ? 'Lijn uitgenomen' : 'Lijn vernietigd';
+        blocked.unshift({ id: item.id, ts: item.ts, sscc: sscc, loc: what, line: true });
+        blocked = blocked.slice(0, 10);
+        signal('ok');
+        if (!res.lines.length) {
+          // Laatste lijn weg: splitsen sluiten en melden dat het label weg mag.
+          split = null; splitToken++; render();
+          flash('warn big', shortCode(sscc), 'PALLET LEEG', 0, '✔ ' + what + '. Er ligt niets meer op pallet ' + shortCode(sscc) + ': vernietig het label.');
+        } else {
+          split.lines = res.lines; split.sel = null; split.act = null; split.to = null; split.item = null; split.sending = false; split.hi = 0; split.v++;
+          render();
+          flash('ok line', shortCode(item.to || sscc), item.act === ACT.MOVE ? '✔ lijn verplaatst' : item.act === ACT.OUT ? '✔ lijn uitgenomen' : '✔ lijn vernietigd', 1800);
+        }
+      } else if (res && res.error === 'rejected') {
+        split.item = null;
+        fail('GEWEIGERD', serrText(res) + ' Niets weggeschreven. De lijst wordt ververst.');
+        reloadLines();
+      } else if (res && res.ok) {
+        split.item = null;
+        fail('Splitsen mislukt', SERR_TEXT.oldscript);
+      } else if (res && (res.error === 'busy' || res.error === 'badresponse')) {
+        fail('NIET BEVESTIGD', serrText(res) + ' Druk ' + keyLabel(CONFIG.KEYS_SPLITSEN, 'F3') + ' om opnieuw te verzenden.');
+      } else {
+        split.item = null;
+        fail('Splitsen mislukt', serrText(res) + ' Niets weggeschreven.');
+      }
+    }, function () {
+      fail('NIET BEVESTIGD', 'Geen antwoord van de server. Druk ' + keyLabel(CONFIG.KEYS_SPLITSEN, 'F3') + ' om opnieuw te verzenden.');
     });
   }
 
@@ -948,6 +1246,17 @@ var CONFIG = {
       else if (/^F\d+$/.test(e.key)) e.preventDefault();
       return;
     }
+    if (split) { // tijdens het splitsen hebben F1, F2 en F4 een eigen betekenis
+      var spAct = keyMatches(e, CONFIG.KEYS_SPLIT_VERPLAATS) ? ACT.MOVE : keyMatches(e, CONFIG.KEYS_SPLIT_UITGENOMEN) ? ACT.OUT : keyMatches(e, CONFIG.KEYS_SPLIT_VERNIETIG) ? ACT.DESTROY : '';
+      if (spAct) { e.preventDefault(); e.stopPropagation(); if (!e.repeat) { inp.value = ''; chooseSplitAct(spAct); } return; }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); moveHighlight(e.key === 'ArrowDown' ? 1 : -1); return; }
+      if (e.key === 'Enter' && !inp.value && split.lines && split.sel === null) { e.preventDefault(); if (!e.repeat) chooseLine(split.hi); return; }
+    }
+    if (keyMatches(e, CONFIG.KEYS_SPLITSEN)) {
+      e.preventDefault(); e.stopPropagation();
+      if (!e.repeat) { inp.value = ''; chooseSplit(); }
+      return;
+    }
     if (keyMatches(e, CONFIG.KEYS_COMBINEREN)) {
       e.preventDefault(); e.stopPropagation();
       if (!e.repeat) { inp.value = ''; chooseCombine(); }
@@ -964,8 +1273,8 @@ var CONFIG = {
     if (e.key === 'Enter') { e.preventDefault(); if (!e.repeat) submitInput(); return; }
     if (/^F\d+$/.test(e.key)) { e.preventDefault(); return; } // andere functietoetsen: geen browserhulp, geen herladen
 
-    // Een nieuwe toets of scan haalt een foutmelding weg.
-    if (/^err/.test($('flash').className)) hideFlash();
+    // Een nieuwe toets of scan haalt een foutmelding (of "pallet leeg") weg.
+    if (/^(err|warn)/.test($('flash').className)) hideFlash();
 
     // Staat de focus niet in het invoerveld, dan het teken zelf toevoegen.
     if (document.activeElement !== inp) {
@@ -996,10 +1305,10 @@ var CONFIG = {
     window.addEventListener('popstate', function () {
       armBack();
       if (dlgOpen) { closeDialog(); return; }
-      if (openSscc || combine) { inp.value = ''; hideFlash(); cancelPallet(); }
+      if (openSscc || combine || split) { inp.value = ''; hideFlash(); cancelPallet(); }
     });
   }
-  inp.addEventListener('input', function () { if (/^err/.test($('flash').className)) hideFlash(); });
+  inp.addEventListener('input', function () { if (/^(err|warn)/.test($('flash').className)) hideFlash(); });
 
   var manualKeyboard = false; // ⌨ aangezet: dan altijd focus, ook met FOCUS_INPUT false
   function keepFocus() {
@@ -1033,10 +1342,18 @@ var CONFIG = {
     addActionButton('bStatus' + i, st.keys && st.keys.length ? keyLabel(st.keys, '') : '', st.text, function () { inp.value = ''; chooseStatus(i); });
   });
   combineLabel = addActionButton('bCombine', keyLabel(CONFIG.KEYS_COMBINEREN, 'F5'), 'Combineer', function () { inp.value = ''; chooseCombine(); });
+  addActionButton('bSplit', keyLabel(CONFIG.KEYS_SPLITSEN, 'F3'), 'Splitsen', function () { inp.value = ''; chooseSplit(); });
   addActionButton('bCancel', keyLabel(CONFIG.KEYS_ANNULEREN, 'F8'), 'Annuleer', function () { inp.value = ''; hideFlash(); cancelPallet(); });
   // Smal scherm: drie knoppen per rij, Annuleer vult de rest van de laatste rij. Breed scherm: alles op één rij.
-  $('actions').style.setProperty('--n', String(STATUSES.length + 2));
-  $('actions').style.setProperty('--cancel-span', String(3 - ((STATUSES.length + 1) % 3)));
+  $('actions').style.setProperty('--n', String(STATUSES.length + 3));
+  $('actions').style.setProperty('--cancel-span', String(3 - ((STATUSES.length + 2) % 3)));
+  // Knoppen tijdens het splitsen (alleen dan zichtbaar).
+  addActionButton('bSpMove', keyLabel(CONFIG.KEYS_SPLIT_VERPLAATS, 'F1'), 'Verplaats', function () { inp.value = ''; chooseSplitAct(ACT.MOVE); });
+  addActionButton('bSpOut', keyLabel(CONFIG.KEYS_SPLIT_UITGENOMEN, 'F2'), 'Uitgenomen', function () { inp.value = ''; chooseSplitAct(ACT.OUT); });
+  addActionButton('bSpDestroy', keyLabel(CONFIG.KEYS_SPLIT_VERNIETIG, 'F4'), 'Vernietig', function () { inp.value = ''; chooseSplitAct(ACT.DESTROY); });
+  addActionButton('bSpConfirm', keyLabel(CONFIG.KEYS_SPLITSEN, 'F3'), 'Bevestig', function () { inp.value = ''; chooseSplit(); });
+  splitLabels.cancel = addActionButton('bSpCancel', keyLabel(CONFIG.KEYS_ANNULEREN, 'F8'), 'Annuleer', function () { inp.value = ''; hideFlash(); cancelPallet(); });
+  ['bSpMove', 'bSpOut', 'bSpDestroy', 'bSpConfirm', 'bSpCancel'].forEach(function (id) { $(id).classList.add('sp'); });
   // inputmode "text": actief toetsenbord (IME) op het veld, dan altijd focus.
   // inputmode "none": geen schermtoetsenbord; de scanner moet toetsaanslagen sturen.
   function setInputMode(text) {

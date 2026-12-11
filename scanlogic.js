@@ -23,6 +23,7 @@
     barcodeAnnuleren: 'CMDESC',
     barcodeCombineren: 'CMDCOMB',                // commando-barcode voor Combineer (reserve voor de toets)
     combineText: 'Samengevoegd met',             // kolom C bij combineren: deze tekst + korte code van de doelpallet
+    barcodeSplitsen: 'CMDSPLIT',                 // commando-barcode voor Splitsen (reserve voor de toets)
     shortCodeFrom: 14,                           // korte palletcode: cijfers 14 tot 17 van de SSCC
     shortCodeLen: 4,                             // (de vier laatste vóór het controlecijfer)
     // Vernietigde pallets (Folielijst): een nummer in de lijst slaat op een
@@ -76,7 +77,7 @@
    *   { type: 'sscc',     sscc: '18 cijfers' }
    *   { type: 'location', location: 'A03' }
    *   { type: 'status',   target: 'Buffer' }           een vaste bestemming uit de lijst
-   *   { type: 'command',  command: 'ANNULEREN' | 'COMBINEREN' }
+   *   { type: 'command',  command: 'ANNULEREN' | 'COMBINEREN' | 'SPLITSEN' }
    *   { type: 'error',    code, message, detail }
    */
   function parseScan(raw, cfg) {
@@ -99,6 +100,7 @@
     }
     if (c.barcodeAnnuleren && upper === String(c.barcodeAnnuleren).toUpperCase()) return { type: 'command', command: 'ANNULEREN' };
     if (c.barcodeCombineren && upper === String(c.barcodeCombineren).toUpperCase()) return { type: 'command', command: 'COMBINEREN' };
+    if (c.barcodeSplitsen && upper === String(c.barcodeSplitsen).toUpperCase()) return { type: 'command', command: 'SPLITSEN' };
 
     var pattern = new RegExp(c.locationPattern);
 
@@ -209,11 +211,12 @@
    *   { do: 'open',          sscc }
    *   { do: 'write',         sscc, target }   target = locatie of een vaste bestemming (bv. "Buffer")
    *   { do: 'combine_start', sscc }           Combineer gedrukt: deze pallet wordt leeg, scan nu de doelpallet
+   *   { do: 'split_start',   sscc }           Splitsen gedrukt: haal de lijnen van deze pallet op
    *   { do: 'cancel',        sscc }
    *   { do: 'ignore' }                        niets doen (bv. dezelfde pallet opnieuw gescand)
    *   { do: 'error',         message, detail }       bij een vernietigde pallet ook code: 'destroyed' en sscc
    */
-  function decide(openSscc, parsed, check) {
+  function decide(openSscc, parsed, check, cfg) {
     var dead = checker(check);
     if (!parsed || parsed.type === 'error') {
       return { do: 'error', message: parsed ? parsed.message : 'Onbekende invoer', detail: parsed ? parsed.detail : '' };
@@ -241,6 +244,12 @@
       if (!openSscc) return { do: 'error', message: 'Eerst pallet scannen', detail: 'Scan eerst de pallet die leeg is, druk dan Combineer.' };
       if (dead(openSscc)) return destroyedError(openSscc);
       return { do: 'combine_start', sscc: openSscc };
+    }
+    if (parsed.type === 'command' && parsed.command === 'SPLITSEN') {
+      if (!openSscc) return { do: 'error', message: 'Eerst pallet scannen', detail: 'Scan eerst de pallet, druk dan Splitsen.' };
+      if (dead(openSscc)) return destroyedError(openSscc);
+      if (!isOwnSscc(openSscc, cfg)) return notOwnError(openSscc);
+      return { do: 'split_start', sscc: openSscc };
     }
     return { do: 'error', message: 'Onbekende invoer', detail: '' };
   }
@@ -271,6 +280,7 @@
       return { do: 'combine_target', from: from, to: parsed.sscc };
     }
     if (parsed.type === 'command' && parsed.command === 'ANNULEREN') return { do: 'cancel', sscc: from };
+    if (parsed.type === 'command' && parsed.command === 'SPLITSEN') return { do: 'error', message: 'Combineren bezig', detail: 'Scan de pallet waarop alles nu ligt, of annuleer.' };
     if (parsed.type === 'command' && parsed.command === 'COMBINEREN') {
       if (!to) return { do: 'error', message: 'Scan eerst de doelpallet', detail: 'De pallet waarop de goederen van ' + tail(from) + ' nu liggen.' };
       if (dead(from)) return destroyedError(from);  // lijst intussen ververst
@@ -278,6 +288,97 @@
       return { do: 'combine_write', from: from, to: to, target: combineTarget(to, cfg) };
     }
     return { do: 'error', message: 'Scan een pallet', detail: 'Combineren bezig: scan de pallet waarop alles nu ligt, of annuleer.' };
+  }
+
+  /* ---------------------------------------------------------------------
+   * Splitsen: één productlijn van een pallet verplaatsen, uitnemen of
+   * vernietigen. De lijnen komen uit de stock (via Code.gs); de app schrijft
+   * één rij per actie in het tabblad Lijnscans.
+   * --------------------------------------------------------------------- */
+  // Wat in kolom E van Lijnscans komt. De formules in Stock invoer zoeken op deze teksten.
+  var SPLIT_ACTS = { MOVE: 'Verplaatst', OUT: 'Uitgenomen', DESTROY: 'Vernietigd' };
+
+  /* Eigen SSCC? Alleen die hebben een palletnummer in de stock (tabblad Bewerking filtert op dit prefix). */
+  function isOwnSscc(sscc, cfg) {
+    var c = withDefaults(cfg), s = String(sscc || ''), prefix = String(c.ownSsccPrefix || '');
+    return /^[0-9]{18}$/.test(s) && !!prefix && s.slice(0, prefix.length) === prefix;
+  }
+  function notOwnError(sscc) {
+    return { do: 'error', message: 'Geen eigen pallet', detail: 'Pallet ' + tail(sscc) + ' heeft geen eigen SSCC. Splitsen kan alleen met eigen pallets.' };
+  }
+
+  /* Een getypt lijnnummer ("3" + Enter) in de lijst: geeft de index (vanaf 0), of -1. */
+  function lineIndex(raw, count) {
+    var s = clean(raw);
+    if (!/^[0-9]{1,3}$/.test(s)) return -1;
+    var n = parseInt(s, 10);
+    return n >= 1 && n <= count ? n - 1 : -1;
+  }
+
+  /*
+   * Beslissen tijdens het splitsen. "split" is
+   *   { sscc, lines, sel, act, to }
+   *   sscc  = de gescande pallet; lines = array van lijnen, of null zolang ze geladen worden;
+   *   sel   = index van de gekozen lijn of null; act = gekozen actie (SPLIT_ACTS) of null;
+   *   to    = doelpallet bij Verplaatst, of null.
+   * "ev" is een ontlede scan (parseScan) of één van:
+   *   { type: 'line', index }        lijn gekozen (tik, of nummer + Enter)
+   *   { type: 'splitact', act }      actie gekozen
+   *   { type: 'command', command: 'SPLITSEN' }   = bevestig
+   * Resultaat is één van:
+   *   { do: 'split_select', index }
+   *   { do: 'split_act',    act }
+   *   { do: 'split_target', to }
+   *   { do: 'split_write',  sscc, line, act, to }   bevestigd: stuur de actie naar de server
+   *   { do: 'split_back' }                          Annuleer met een gekozen lijn: terug naar de lijst
+   *   { do: 'cancel', sscc }                        Annuleer in de lijst: splitsen sluiten
+   *   { do: 'ignore' } | { do: 'error', message, detail }
+   */
+  function decideSplit(split, ev, cfg, check) {
+    var dead = checker(check);
+    var sscc = split && split.sscc ? String(split.sscc) : '';
+    if (!sscc) return decide(null, ev, check, cfg);
+    var lines = split && Array.isArray(split.lines) ? split.lines : null;
+    var sel = split && typeof split.sel === 'number' && lines && split.sel >= 0 && split.sel < lines.length ? split.sel : null;
+    var act = sel !== null && split.act ? String(split.act) : '';
+    var to = act === SPLIT_ACTS.MOVE && split.to ? String(split.to) : '';
+    var isCmd = function (name) { return ev && ev.type === 'command' && ev.command === name; };
+
+    if (isCmd('ANNULEREN')) return sel !== null ? { do: 'split_back' } : { do: 'cancel', sscc: sscc };
+    if (!lines) return { do: 'error', message: 'Even wachten', detail: 'De lijnen van pallet ' + tail(sscc) + ' worden opgehaald.' };
+    if (!ev || ev.type === 'error') {
+      return { do: 'error', message: ev ? ev.message : 'Onbekende invoer', detail: ev ? ev.detail : '' };
+    }
+    if (ev.type === 'line') {
+      if (sel !== null) return { do: 'error', message: 'Lijn al gekozen', detail: 'Annuleer eerst om een andere lijn te kiezen.' };
+      if (typeof ev.index !== 'number' || ev.index < 0 || ev.index >= lines.length) return { do: 'error', message: 'Lijn bestaat niet', detail: 'Kies een nummer van 1 tot ' + lines.length + '.' };
+      return { do: 'split_select', index: ev.index };
+    }
+    if (ev.type === 'splitact') {
+      if (sel === null) return { do: 'error', message: 'Kies eerst een lijn', detail: 'Tik op een lijn, of typ het nummer en Enter.' };
+      if (ev.act !== SPLIT_ACTS.MOVE && ev.act !== SPLIT_ACTS.OUT && ev.act !== SPLIT_ACTS.DESTROY) return { do: 'error', message: 'Onbekende actie', detail: '' };
+      if (ev.act === act) return { do: 'ignore' };
+      return { do: 'split_act', act: ev.act };
+    }
+    if (ev.type === 'sscc') {
+      if (act !== SPLIT_ACTS.MOVE) {
+        return { do: 'error', message: 'Splitsen bezig', detail: sel === null ? 'Kies een lijn, of annuleer.' : 'Kies eerst Verplaats om een doelpallet te scannen, of annuleer.' };
+      }
+      if (ev.sscc === sscc) return { do: 'error', message: 'Dat is dezelfde pallet', detail: 'Scan de pallet waarop de lijn nu ligt.' };
+      if (ev.sscc === to) return { do: 'ignore' };
+      if (dead(ev.sscc)) return destroyedError(ev.sscc);
+      if (!isOwnSscc(ev.sscc, cfg)) return notOwnError(ev.sscc);
+      return { do: 'split_target', to: ev.sscc };
+    }
+    if (isCmd('SPLITSEN')) {
+      if (sel === null) return { do: 'error', message: 'Kies eerst een lijn', detail: 'Tik op een lijn, of typ het nummer en Enter.' };
+      if (!act) return { do: 'error', message: 'Kies een actie', detail: 'Verplaats, Uitgenomen of Vernietig.' };
+      if (act === SPLIT_ACTS.MOVE && !to) return { do: 'error', message: 'Scan eerst de doelpallet', detail: 'De pallet waarop de lijn nu ligt.' };
+      if (dead(sscc)) return destroyedError(sscc);          // lijst intussen ververst
+      if (to && dead(to)) return destroyedError(to);
+      return { do: 'split_write', sscc: sscc, line: lines[sel], act: act, to: to || null };
+    }
+    return { do: 'error', message: 'Splitsen bezig', detail: 'Kies een lijn of een actie, of annuleer.' };
   }
 
   return {
@@ -290,6 +391,10 @@
     combineTarget: combineTarget,
     decide: decide,
     decideCombine: decideCombine,
+    decideSplit: decideSplit,
+    SPLIT_ACTS: SPLIT_ACTS,
+    isOwnSscc: isOwnSscc,
+    lineIndex: lineIndex,
     destroyedSet: destroyedSet,
     palletNumber: palletNumber,
     isDestroyed: isDestroyed
